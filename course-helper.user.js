@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.5.3
+// @version      0.5.4
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，需配合题库/规则使用）
 // @author       1016149993-a11y
 // @license      MIT
@@ -11,10 +11,10 @@
 // @match        *://*.ulearning.com.cn/*
 // @run-at       document-idle
 // @grant        none
-// @homepageURL  https://github.com/1016149993-a11y/course-helper
-// @supportURL   https://github.com/1016149993-a11y/course-helper/issues
-// @updateURL    https://cdn.jsdelivr.net/gh/1016149993-a11y/course-helper@main/course-helper.user.js
-// @downloadURL  https://cdn.jsdelivr.net/gh/1016149993-a11y/course-helper@main/course-helper.user.js
+// @homepageURL  https://github.com/Minnjee/course-helper
+// @supportURL   https://github.com/Minnjee/course-helper/issues
+// @updateURL    https://cdn.jsdelivr.net/gh/Minnjee/course-helper@main/course-helper.user.js
+// @downloadURL  https://cdn.jsdelivr.net/gh/Minnjee/course-helper@main/course-helper.user.js
 // ==/UserScript==
 //
 // 安装：Tampermonkey 或 脚本猫（ScriptCat）→ 直接打开本文件的 Raw 链接会提示安装；
@@ -25,8 +25,8 @@
 //      注意：过高倍速可能被平台记为异常或超出视频解码能力，请按需使用。
 //   2. 章节：列出当前页面检测到的章节/课程链接，点击跳转（通用扫描，不针对某平台写死）。
 //   3. 记忆位置：每个视频的播放位置存 localStorage，刷新后自动续播（弹提示）。
-//   4. 自动下一章节（连播）：默认关闭，需在面板手动勾选；视频正常播完 3 秒后
-//      自动进入下一章节。播放本身仍真实进行。
+//   4. 自动下一章节（连播）：默认关闭，需在面板手动勾选。学习通会等本卡视频
+//      播完、课件到末页，确认完成后再点“下一节”。
 //   5. 自动答题：检测到题目页时可自动作答（默认关闭，需在面板手动勾选；
 //      需要题库或平台规则支持，请自行扩展）。
 
@@ -35,8 +35,10 @@
 
   // 学习通各子域（mooc1/i.chaoxing.com 等）靠 document.domain 互通，
   // 提前声明让脚本实例之间能跨 iframe 访问视频
+  // about:blank / srcdoc 的 hostname 为空，但会继承所属页面的域。
+  var isChaoxing = /(^|\.)chaoxing\.com$/.test(location.hostname || document.domain);
   try {
-    if (/(^|\.)chaoxing\.com$/.test(location.hostname) && document.domain !== 'chaoxing.com') {
+    if (isChaoxing && location.hostname && document.domain !== 'chaoxing.com') {
       document.domain = 'chaoxing.com';
     }
   } catch (e) {}
@@ -96,13 +98,14 @@
   }
 
   // 收集当前文档及所有同源 iframe（含嵌套）里的 video，跨域 iframe 直接跳过
-  function allVideos() {
-    var out = [], docs = scanDocs(), i;
+  function allVideos(docs) {
+    var out = [], i;
+    docs = docs || scanDocs();
     for (i = 0; i < docs.length; i++) {
       out = out.concat(Array.prototype.slice.call(docs[i].querySelectorAll('video')));
     }
-    // 常规扫描一无所获时，尝试穿透 Shadow DOM（新版播放器可能把 video 藏进去）
-    if (!out.length) {
+    // 学习通同一卡片可同时有普通播放器和 Shadow DOM 播放器。
+    if (isChaoxing || !out.length) {
       for (i = 0; i < docs.length; i++) collectShadowVideos(docs[i], out);
     }
     return out;
@@ -111,10 +114,10 @@
   function collectShadowVideos(root, out) {
     try {
       var all = root.querySelectorAll('*');
-      for (var i = 0; i < all.length && i < 800; i++) {
+      for (var i = 0; i < all.length; i++) {
         var sr = all[i].shadowRoot;
         if (sr) {
-          out = out.concat(Array.prototype.slice.call(sr.querySelectorAll('video')));
+          sr.querySelectorAll('video').forEach(function (v) { out.push(v); });
           collectShadowVideos(sr, out);
         }
       }
@@ -180,6 +183,13 @@
     dbg('发现视频:', String(v.currentSrc || v.src || '(无src/blob)').slice(0, 80));
     v.addEventListener('loadedmetadata', restorePos);
     v.addEventListener('play', restorePos);
+    var last = 0;
+    v.addEventListener('timeupdate', function () {
+      var now = Date.now();
+      if (now - last > 5000) { last = now; savePos(v); }
+    });
+    // 学习通仅由顶层轮询读取实时 ended，避免旧播放器的定时器翻动新卡。
+    if (isChaoxing) return;
     v.addEventListener('ended', function () {
       v._dslEndedFired = true;
       lastEndedAt = Date.now();
@@ -189,10 +199,7 @@
       toast('本节播完，即将自动继续…');
       setTimeout(function () { autoNext(v); }, 4000);
     });
-    var last = 0;
     v.addEventListener('timeupdate', function () {
-      var now = Date.now();
-      if (now - last > 5000) { last = now; savePos(v); }
       // 兜底：个别平台在结束前拦截 ended 事件，接近结尾时直接触发
       try {
         var d = v.duration;
@@ -843,14 +850,78 @@
     return null;
   }
 
-  // 学习通专用推进：点击"下一节"按钮（PCount.next）翻到下一张卡，不跳过同章节卡
-  // 三种按钮形态：#prevNextFocusNext（卡内翻页）、.prev_next.next、.nextChapter（测试/末尾卡翻页）
-  // 当前卡有未播完的视频时不翻卡，让视频先播
-  function chaoxingAdvance() {
+  // 学习通只允许顶层页面翻卡。没有完成证据时留在原页，不走通用跳章。
+  var CX_DOC = '.doc-wrapper, .doc-player-component, .file-doc, .file-ppt, .doc-iframe, ' +
+    '.ans-insertdoc-online, .ans-insertppt-online, iframe[src*="/modules/pdf/"], ' +
+    'iframe[src*="/modules/doc/"], iframe[src*="/modules/ppt/"]';
+  var CX_VIDEO = '.ans-insertvideo-online, iframe[src*="/modules/video/"]';
+  var cxReady = null;
+
+  function pageNumber(el) {
+    var match = el && String(el.value || el.textContent).match(/^\s*(?:\/|共)?\s*(\d+)\s*页?\s*$/);
+    return match ? Number(match[1]) : 0;
+  }
+
+  function coursewareDone(root) {
+    var current = root.querySelector('#pageNum, #pageNumber, .current-page, .page-num');
+    var total = root.querySelector('#totalPage, #totalPages, #numPages, .total-page, .page-count');
+    // 有页码时必须是有效末页，防止外壳滚到底而内容仍在中间页。
+    var page = pageNumber(current);
+    if ((current || total) && (!page || page !== pageNumber(total))) return false;
+    // 仅查看课件自身的滚动区域，不能拿外层课程页的滚动位置作证。
+    var sc = root.querySelector('#viewerContainer, .doc-scroll, .ppt-scroll') ||
+      (root.nodeType === 9 ? root.scrollingElement : root);
+    if (sc && sc.clientHeight && sc.scrollHeight > sc.clientHeight + 2) {
+      return sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 2;
+    }
+    return page > 0;
+  }
+
+  // 返回完成的内容及其身份；任何一个任务未完成或无法读取均返回 null。
+  function completedCard(docs, videos, quiz) {
+    var parts = quiz ? [quiz.doc] : [];
+    var i, j;
+    for (i = 0; i < videos.length; i++) {
+      var v = videos[i];
+      if (!v.ended || v.seeking || v.error) return null;
+      parts.push(v, v.currentSrc);
+    }
+    for (i = 0; i < docs.length; i++) {
+      var doc = docs[i];
+      var frames = doc.querySelectorAll('iframe');
+      for (j = 0; j < frames.length; j++) {
+        var f = frames[j];
+        var isDoc = !!f.closest(CX_DOC);
+        var isPlayer = f.matches(CX_VIDEO);
+        var task = f.closest('.ans-attach-ct');
+        if (!isDoc && !isPlayer && !task && !f.offsetWidth) continue;
+        var child = f.contentDocument;
+        if (!child || docs.indexOf(child) < 0 || child.readyState !== 'complete') return null;
+        if (task && (!child.body || !child.body.hasChildNodes())) return null;
+        if (isPlayer && !videos.some(function (video) { return video.ownerDocument === child; })) return null;
+        if (isDoc && !child.querySelector(CX_DOC)) {
+          if (!coursewareDone(child)) return null;
+          parts.push(child);
+        }
+      }
+      var viewers = doc.querySelectorAll(CX_DOC);
+      for (j = 0; j < viewers.length; j++) {
+        var viewer = viewers[j];
+        // iframe 在上面按其内部文档判断，嵌套容器只检查最内层。
+        if (viewer.tagName === 'IFRAME' || viewer.querySelector('iframe, ' + CX_DOC)) continue;
+        if (!coursewareDone(viewer)) return null;
+        parts.push(viewer);
+      }
+    }
+    return parts.length ? parts : null;
+  }
+
+  function chaoxingAdvance(docs, vids) {
     // 学习通题目页：未完成时优先自动答题，否则暂停连播
     var q = detectQuizPage();
     if (q) {
       if (!isQuizDone(q)) {
+        cxReady = null;
         if (autoAnswerEnabled()) {
           autoAnswer();
           if (autoSubmitEnabled()) return 'quiz';
@@ -863,30 +934,41 @@
       setQuizPaused(false);
       collectAnswersFromPage(q.doc, q.platform);
     }
-    var vids = allVideos();
-    for (var i = 0; i < vids.length; i++) {
-      if (!vids[i]._dslAdvanced) return null; // 有未播完视频，不翻卡
+    var parts = completedCard(docs, vids, q);
+    if (!parts) {
+      cxReady = null;
+      autoPlayVideos(vids);
+      return;
     }
-    var docs = frameDocs();
-    for (i = 0; i < docs.length; i++) {
-      var btn = docs[i].querySelector('#prevNextFocusNext, .prev_next.next, .nextChapter');
-      if (btn && btn.style.display !== 'none' && btn.offsetWidth > 0) {
+    // 连续多轮确认同一张卡仍已完成。重播、换源、加载新课件都会重新计时。
+    if (!cxReady || parts.length !== cxReady.parts.length ||
+        parts.some(function (part, i) { return part !== cxReady.parts[i]; })) {
+      cxReady = { parts: parts, since: Date.now(), clicked: false };
+      return;
+    }
+    if (cxReady.clicked || Date.now() - cxReady.since < 6000) return;
+    for (var i = 0; i < docs.length; i++) {
+      var buttons = docs[i].querySelectorAll('#prevNextFocusNext, .prev_next.next, .nextChapter');
+      for (var j = 0; j < buttons.length; j++) {
+        var btn = buttons[j];
+        if (!btn.offsetWidth || btn.matches(':disabled, .disabled, [aria-disabled="true"]')) continue;
+        if (docs[i].defaultView.getComputedStyle(btn).visibility !== 'visible') continue;
         if (advanceThrottled()) {
-          try { btn.click(); dbg('点击学习通"下一节"按钮'); } catch (e) {}
-          return 'next';
+          cxReady.clicked = true;
+          btn.click();
+          dbg('已点击学习通“下一节”');
         }
-        return 'wait';
+        return;
       }
     }
-    return null;
   }
 
   // 通用自动播放：非优学院页面（学习通等）下，主循环自动播放暂停中的视频
-  function autoPlayVideos() {
-    var vids = allVideos();
+  function autoPlayVideos(vids) {
+    vids = vids || allVideos();
     for (var i = 0; i < vids.length; i++) {
       var v = vids[i];
-      if (v._dslAdvanced) continue; // 跳过刚播完、等待推进的
+      if (isChaoxing ? v.ended : v._dslAdvanced) continue;
       try {
         if (!v.paused) continue;
         var p = v.play();
@@ -911,9 +993,6 @@
     // 优学院/ULearning：轮询推进（弹窗 → 续播 → 课件滚动 → 翻页）
     var r = ulearningAdvance(endedVideo);
     if (r) { if (r === 'next') toast('已自动进入下一节'); return; }
-    // 学习通：点击"下一节"翻下一张卡
-    r = chaoxingAdvance();
-    if (r) { if (r === 'next') toast('已进入下一节'); return; }
     // —— 通用路径：章节列表定位 ——
     // 兜底再次检测题目页，防止通用路径误跳到下一章
     var q = detectQuizPage();
@@ -1261,12 +1340,16 @@
   maybeCreate();
   setInterval(function () {
     maybeCreate();
-    allVideos().forEach(function (v) { watchVideo(v); });
+    var docs = scanDocs(), videos = allVideos(docs);
+    videos.forEach(function (v) { watchVideo(v); });
     watchQuizSubmission();
     if (autoAnswerEnabled()) autoAnswer(); // 自动答题独立运行
-    if (autoNextEnabled() && !isQuizPaused()) {
+    var enabled = autoNextEnabled() && !isQuizPaused();
+    if (isChaoxing) {
+      if (!enabled) cxReady = null;
+      else if (window === window.top) chaoxingAdvance(docs, videos);
+    } else if (enabled) {
       var r = ulearningAdvance(null); // 连播：每轮驱动一次推进（含无视频页自动跳下一页）
-      if (!r) r = chaoxingAdvance(); // 学习通：点"下一节"翻下一张卡
       if (!r) {
         if (allVideos().length === 0) {
           // 课件页（学习通等）常伴随同章节视频卡，不自动跳章避免跳过
@@ -1289,7 +1372,7 @@
     }
     if (!hasUserSpeed()) return; // 用户没选过倍速时不干预，保留平台自带倍速
     var s = savedSpeed();
-    allVideos().forEach(function (v) {
+    videos.forEach(function (v) {
       try { if (v.playbackRate !== s) v.playbackRate = s; } catch (e) {}
     });
   }, 3000);

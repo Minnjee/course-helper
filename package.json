@@ -1,0 +1,6 @@
+{
+  "name": "course-helper",
+  "private": true,
+  "scripts": { "test": "node --test" },
+  "devDependencies": { "playwright-core": "1.66.0" }
+}
