@@ -12,7 +12,7 @@ after(async () => { await browser?.close(); });
 const next = '<button id="prevNextFocusNext" onclick="window.turns++">下一节</button>';
 const chapters = '<a class="active">第一章</a><a onclick="window.turns++">第二章</a>';
 
-async function course(t, html, host = 'mooc1.chaoxing.com') {
+async function course(t, html, host = 'mooc1.chaoxing.com', frames = {}) {
   const page = await browser.newPage();
   t.after(() => page.close());
   const errors = [];
@@ -20,7 +20,8 @@ async function course(t, html, host = 'mooc1.chaoxing.com') {
   // Intercept all requests. No login or live course is involved.
   await page.route('**/*', route => route.fulfill({
     contentType: 'text/html; charset=utf-8',
-    body: route.request().frame() === page.mainFrame() ? '<!doctype html>' + html : '<body></body>'
+    body: '<!doctype html>' + (route.request().frame() === page.mainFrame()
+      ? html : frames[new URL(route.request().url()).pathname] || '<body></body>')
   }));
   await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
   await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
@@ -33,7 +34,11 @@ async function course(t, html, host = 'mooc1.chaoxing.com') {
     await frame.addScriptTag({ path: path.resolve(__dirname, '../course-helper.user.js') });
   }
   async function check(seconds, expected) {
-    await page.clock.runFor(seconds * 1000);
+    // Yield between polls so the nested reader can answer via MessagePort
+    // before virtual time reaches the next tick or the reply timeout.
+    for (let elapsed = 0; elapsed < seconds; elapsed += 3) {
+      await page.clock.runFor(Math.min(3, seconds - elapsed) * 1000);
+    }
     assert.deepEqual(errors, []);
     assert.equal(await page.evaluate(() => window.turns), expected);
   }
@@ -200,4 +205,65 @@ test('a disabled or invisible next button is not activated', async t => {
   await check(12, 0);
   await page.evaluate(() => document.querySelector('.nextChapter').removeAttribute('aria-disabled'));
   await check(6, 1);
+});
+
+test('auto-next scrolls a local slide deck in overlapping steps and waits at the end', async t => {
+  const { page, check } = await course(t, next +
+    '<div class="file-ppt" style="height:200px;overflow:auto"><div style="height:620px"></div></div>');
+  const top = () => page.locator('.file-ppt').evaluate(el => el.scrollTop);
+  await check(3, 0);
+  assert.equal(await top(), 0);
+  await check(6, 0);
+  assert.ok(await top() > 0 && await top() < 200);
+  await check(12, 0);
+  assert.equal(await top(), 420);
+  await check(6, 0);
+  await check(12, 1);
+});
+
+test('a paginated deck uses its own next-page control and stops at the last slide', async t => {
+  const { page, check } = await course(t, next +
+    '<div class="file-ppt"><input id="pageNum" value="1"><span id="totalPage">3</span>' +
+    '<button aria-label="下一页" onclick="pageNum.value++">下一页</button></div>');
+  await check(9, 0);
+  assert.equal(await page.locator('#pageNum').inputValue(), '2');
+  await check(6, 0);
+  assert.equal(await page.locator('#pageNum').inputValue(), '3');
+  await check(18, 1);
+  assert.equal(await page.locator('#pageNum').inputValue(), '3');
+});
+
+const cardFrame = '<iframe src="/mooc-ans/knowledge/cards"></iframe>';
+const readerFrames = {
+  '/mooc-ans/knowledge/cards': '<div class="ans-attach-ct"><iframe src="/ananas/modules/pdf/index.html"></iframe></div>',
+  '/ananas/modules/pdf/index.html': '<iframe src="https://pan-yz.chaoxing.com/screen/v2/file_sample"></iframe>',
+  '/screen/v2/file_sample': '<div id="slides" style="height:100px;overflow:auto"><div style="height:305px"></div></div>'
+};
+
+test('nested Chaoxing cloud reader scrolls, pauses when disabled, and reports a stable end', async t => {
+  const { page, check } = await course(t, next + cardFrame, 'mooc1.chaoxing.com', readerFrames);
+  const reader = page.frame({ url: /pan-yz/ });
+  const top = () => reader.evaluate(() => document.querySelector('#slides').scrollTop);
+  await check(9, 0);
+  const first = await top();
+  assert.ok(first > 0 && first < 100);
+  await page.evaluate(() => localStorage.setItem('dsl_autonext', '0'));
+  await check(18, 0);
+  assert.equal(await top(), first);
+  await page.evaluate(() => localStorage.setItem('dsl_autonext', '1'));
+  await check(18, 0);
+  assert.equal(await top(), 205);
+  await check(15, 1);
+  assert.equal(await page.evaluate(() => window.scrollY), 0);
+});
+
+test('an unloaded cloud reader cannot be replaced by scrolling the PDF shell', async t => {
+  const frames = {
+    ...readerFrames,
+    '/ananas/modules/pdf/index.html': '<div style="height:1000px">' + readerFrames['/ananas/modules/pdf/index.html'] + '</div>',
+    '/screen/v2/file_sample': '<span>加载中</span>'
+  };
+  const { page, check } = await course(t, next + cardFrame, 'mooc1.chaoxing.com', frames);
+  await check(30, 0);
+  assert.equal(await page.frame({ url: /modules\/pdf/ }).evaluate(() => window.scrollY), 0);
 });

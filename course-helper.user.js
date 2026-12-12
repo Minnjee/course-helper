@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.5.4
+// @version      0.5.5
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，需配合题库/规则使用）
 // @author       1016149993-a11y
 // @license      MIT
@@ -853,7 +853,7 @@
   // 学习通只允许顶层页面翻卡。没有完成证据时留在原页，不走通用跳章。
   var CX_DOC = '.doc-wrapper, .doc-player-component, .file-doc, .file-ppt, .doc-iframe, ' +
     '.ans-insertdoc-online, .ans-insertppt-online, iframe[src*="/modules/pdf/"], ' +
-    'iframe[src*="/modules/doc/"], iframe[src*="/modules/ppt/"]';
+    'iframe[src*="/modules/doc/"], iframe[src*="/modules/ppt/"], iframe[src*="/screen/"]';
   var CX_VIDEO = '.ans-insertvideo-online, iframe[src*="/modules/video/"]';
   var cxReady = null;
 
@@ -862,23 +862,77 @@
     return match ? Number(match[1]) : 0;
   }
 
+  var readingTimers = new WeakMap();
+  function readingStepDue(root) {
+    var now = Date.now(), timer = readingTimers.get(root);
+    // 首屏也留出阅读时间。关闭连播或切走后重新计时。
+    if (!timer || now - timer.last > 5000) {
+      timer = { next: now + 6000 };
+      readingTimers.set(root, timer);
+    }
+    timer.last = now;
+    if (now < timer.next) return false;
+    timer.next = now + 6000;
+    return true;
+  }
+
   function coursewareDone(root) {
     var current = root.querySelector('#pageNum, #pageNumber, .current-page, .page-num');
     var total = root.querySelector('#totalPage, #totalPages, #numPages, .total-page, .page-count');
-    // 有页码时必须是有效末页，防止外壳滚到底而内容仍在中间页。
-    var page = pageNumber(current);
-    if ((current || total) && (!page || page !== pageNumber(total))) return false;
+    var page = pageNumber(current), count = pageNumber(total);
     // 仅查看课件自身的滚动区域，不能拿外层课程页的滚动位置作证。
     var sc = root.querySelector('#viewerContainer, .doc-scroll, .ppt-scroll') ||
-      (root.nodeType === 9 ? root.scrollingElement : root);
-    if (sc && sc.clientHeight && sc.scrollHeight > sc.clientHeight + 2) {
-      return sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 2;
+      (root.nodeType === 9 ? findScroller(root) || root.scrollingElement : root);
+    var scrollable = sc && sc.clientHeight && sc.scrollHeight > sc.clientHeight + 2;
+    if (scrollable && sc.scrollTop + sc.clientHeight < sc.scrollHeight - 2) {
+      if (readingStepDue(root)) {
+        sc.scrollTop += Math.max(1, Math.floor(sc.clientHeight * 0.85));
+      }
+      return false;
     }
-    return page > 0;
+    if (current || total) {
+      if (!page || !count || page > count) return false;
+      if (page < count) {
+        var nextPage = root.querySelector('#nextPage, .next-page, [aria-label="下一页"], [title="下一页"]');
+        if (nextPage && nextPage.offsetWidth &&
+            !nextPage.matches(':disabled, .disabled, [aria-disabled="true"], #prevNextFocusNext, .nextChapter, .prev_next') &&
+            readingStepDue(root)) nextPage.click();
+        return false;
+      }
+    } else if (!scrollable) return false;
+    readingTimers.delete(root);
+    return true;
   }
 
-  // 返回完成的内容及其身份；任何一个任务未完成或无法读取均返回 null。
-  function completedCard(docs, videos, quiz) {
+  // 学习通 PDF 外壳内的云盘阅读器位于另一子域。只允许课程顶层请求一次检查，
+  // 每轮用独立的消息端口返回本次结果；阅读器不能直接发起切节。
+  function isCloudReader(url) {
+    return /^https:\/\/pan[\w-]*\.chaoxing\.com\/screen\//i.test(url);
+  }
+  if (window !== window.top && isCloudReader(location.href)) {
+    window.addEventListener('message', function (event) {
+      if (event.source !== window.top || !/^https:\/\/[\w-]+\.chaoxing\.com$/i.test(event.origin) ||
+          event.data !== 'dsl-read-slides' || !event.ports[0]) return;
+      var port = event.ports[0];
+      port.postMessage(document.readyState === 'complete' && coursewareDone(document));
+      port.close();
+    });
+    return;
+  }
+
+  function readCloudSlides(frame, callback) {
+    var channel = new MessageChannel(), port = channel.port1;
+    var timeout = setTimeout(function () { port.close(); callback(false); }, 2000);
+    port.onmessage = function (event) {
+      clearTimeout(timeout);
+      port.close();
+      callback(event.data === true);
+    };
+    frame.contentWindow.postMessage('dsl-read-slides', new URL(frame.src).origin, [channel.port2]);
+  }
+
+  // 返回完成的内容及其身份；遇到待检查的云盘阅读器返回 iframe，其余未完成状态返回 null。
+  function completedCard(docs, videos, quiz, readers) {
     var parts = quiz ? [quiz.doc] : [];
     var i, j;
     for (i = 0; i < videos.length; i++) {
@@ -895,6 +949,12 @@
         var isPlayer = f.matches(CX_VIDEO);
         var task = f.closest('.ans-attach-ct');
         if (!isDoc && !isPlayer && !task && !f.offsetWidth) continue;
+        if (isCloudReader(f.src)) {
+          if (!f.offsetWidth || !f.offsetHeight) return null;
+          if (readers.get(f) !== f.src) return f;
+          parts.push(f, f.src);
+          continue;
+        }
         var child = f.contentDocument;
         if (!child || docs.indexOf(child) < 0 || child.readyState !== 'complete') return null;
         if (task && (!child.body || !child.body.hasChildNodes())) return null;
@@ -916,7 +976,7 @@
     return parts.length ? parts : null;
   }
 
-  function chaoxingAdvance(docs, vids) {
+  function chaoxingAdvance(docs, vids, readers) {
     // 学习通题目页：未完成时优先自动答题，否则暂停连播
     var q = detectQuizPage();
     if (q) {
@@ -934,7 +994,21 @@
       setQuizPaused(false);
       collectAnswersFromPage(q.doc, q.platform);
     }
-    var parts = completedCard(docs, vids, q);
+    readers = readers || new Map();
+    var parts = completedCard(docs, vids, q, readers);
+    if (parts && parts.tagName === 'IFRAME') {
+      var reader = parts, src = reader.src;
+      readCloudSlides(reader, function (done) {
+        if (!done || !reader.isConnected || reader.src !== src || !autoNextEnabled() || isQuizPaused()) {
+          cxReady = null;
+          return;
+        }
+        readers.set(reader, src);
+        var fresh = scanDocs();
+        chaoxingAdvance(fresh, allVideos(fresh), readers);
+      });
+      return;
+    }
     if (!parts) {
       cxReady = null;
       autoPlayVideos(vids);
@@ -1166,6 +1240,7 @@
       '<div id="' + PANEL_ID + '-speeds" style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:10px"></div>' +
       '<label style="display:flex;align-items:center;gap:6px;margin:0 0 10px;user-select:none;cursor:pointer">' +
       '<input type="checkbox" id="' + PANEL_ID + '-autonext">自动下一章节（连播）</label>' +
+      (isChaoxing ? '<div style="font-size:12px;color:#555;margin:-5px 0 8px">开启后 PPT 每 6 秒滚动或翻页，读到底再切节。</div>' : '') +
       '<label style="display:flex;align-items:center;gap:6px;margin:0 0 6px;user-select:none;cursor:pointer">' +
       '<input type="checkbox" id="' + PANEL_ID + '-autoanswer">自动答题（选首个选项）</label>' +
       '<label style="display:flex;align-items:center;gap:6px;margin:0 0 10px;user-select:none;cursor:pointer">' +
