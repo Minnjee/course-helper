@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.5.12
+// @version      0.5.13
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，需配合题库/规则使用）
 // @author       1016149993-a11y
 // @license      MIT
@@ -592,7 +592,7 @@
           quizStatus(status + ' · 请手动检查提交提示');
         } else {
           var buttons = Array.prototype.filter.call(prompt.ownerDocument.querySelectorAll('#popok'), visible);
-          if (buttons.length === 1 && /^(确定|确认)$/.test(buttonLabel(buttons[0])) &&
+          if (buttons.length === 1 && /^(确定|确认|提交|确认提交)$/.test(buttonLabel(buttons[0])) &&
               !buttons[0].matches(':disabled, .disabled, [aria-disabled="true"]')) button = buttons[0];
           else quizStatus(status + ' · 等待可用的确认按钮');
         }

@@ -711,3 +711,9 @@ test('quiz: a removed work frame cannot confirm the parent prompt', async t => {
   });
   await check(12, 0);
 });
+
+test('quiz: Chaoxing shows 提交 on popok even when its accessible name is 确定', async t => {
+  const { check } = await nestedQuizPrompt(t, '<a role="button" id="popok" aria-label="确定" onclick="turns++">提交</a>');
+  await check(9, 1);
+  await check(18, 1);
+});
