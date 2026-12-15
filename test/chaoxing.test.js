@@ -359,3 +359,211 @@ test('an inaccessible video task inside the active card still prevents a turn', 
   await check(45, 0);
   assert.match(await page.locator('#dsl-helper-status').textContent(), /等待播放器/);
 });
+
+// Quiz fixtures use the same intercepted Edge session and virtual clock as playback.
+async function enableQuiz(page, bank = {}, submit = true) {
+  await page.evaluate(({ bank, submit }) => {
+    window._courseHelperQuestionBank = bank;
+    localStorage.dsl_autoanswer = '1';
+    localStorage.dsl_autosubmit = submit ? '1' : '0';
+  }, { bank, submit });
+}
+
+test('quiz: graded points are not results, nested questions submit once and confirm', async t => {
+  const { page, check } = await course(t, next + '<div class="preview_title">章节测验</div><iframe src="/work"></iframe>',
+    'mooc1.chaoxing.com', {
+      '/work': `<div class="TiMu"><div class="Zy_TItle">1. 【单选题】首都 (5分)</div>
+        <input type="radio" name="a"><input type="radio" name="a"></div>
+        <div class="singleQuesId"><div class="question-stem">颜色</div>
+        <input type="checkbox"><input type="checkbox"><input type="checkbox"></div>
+        <div class="questionLi"><div class="title">填空</div>
+        <textarea oninput="this.dataset.input=this.value" onchange="this.dataset.change=this.value"></textarea></div>
+        <div class="Zy_bottom"><button onclick="top.turns+=100">暂存</button>
+        <a id="go" onclick="top.turns++;document.querySelector('#confirmSubWin').hidden=false">提交</a></div>
+        <div hidden id="confirmSubWin">确定提交？<button onclick="top.turns+=10">确定</button></div>`
+    });
+  await enableQuiz(page, { 首都: 'B', 颜色: 'AC', 填空: '内容' });
+  await check(15, 11);
+  const work = page.frames()[1];
+  assert.deepEqual(await work.locator('input').evaluateAll(xs => xs.map(x => x.checked)),
+    [false, true, true, false, true]);
+  assert.deepEqual(await work.locator('textarea').evaluate(x => [x.dataset.input, x.dataset.change]), ['内容', '内容']);
+});
+
+test('quiz: prefilled answers wait for a late submit button and honor toggles', async t => {
+  const { page, check } = await course(t, `<div class="TiMu"><b class="title">范围（5分）</b>
+    <input type="radio" checked></div><button disabled type="submit" onclick="turns++">提交</button>` + next);
+  await enableQuiz(page, { 范围: 0 });
+  await check(12, 0);
+  await page.evaluate(() => {
+    localStorage.dsl_autosubmit = '0';
+    document.querySelector('button[type=submit]').disabled = false;
+  });
+  await check(6, 0);
+  await enableQuiz(page, { 范围: 0 });
+  await check(12, 1);
+});
+
+test('quiz: late review in replacement frame saves only correct answers and reuses them', async t => {
+  const { page, check } = await course(t, '<iframe src="/work"></iframe>', 'mooc1.chaoxing.com', {
+    '/work': '<div class="TiMu"><div class="title">原题</div><span class="answer">我的答案：B</span></div>',
+    '/review': `<div class="mark_item"><h3 class="mark_name">1、【多选题】颜色（5.0分）</h3>
+      <div class="mark_answer">我的答案：B 正确答案：A、C 答案解析：说明</div></div>
+      <div class="TiMu"><div class="Zy_TItle">首都</div><div class="right_answer">正确答案：B</div></div>
+      <div class="TiMu"><div class="title">错误</div><div class="answer">我的答案：D</div></div>`,
+    '/retry': `<div class="TiMu"><div class="Zy_TItle">2. 首都</div>
+      <input type="radio" name="x"><input type="radio" name="x"></div>
+      <div class="TiMu"><div class="title">颜色</div>
+      <input type="checkbox"><input type="checkbox"><input type="checkbox"></div>`
+  });
+  await page.evaluate(() => { localStorage.dsl_autonext = '0'; });
+  await check(6, 0);
+  await page.frames()[1].goto('https://mooc1.chaoxing.com/review');
+  await check(6, 0);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname] || '{}')), {
+    颜色: { type: 'multiple', indexes: [0, 2] }, 首都: { type: 'index', index: 1 }
+  });
+  assert.match(await page.locator('#dsl-helper-bankcount').textContent(), /2 道题/);
+  await page.frames()[1].goto('https://mooc1.chaoxing.com/retry');
+  await enableQuiz(page, {}, false);
+  await check(9, 0);
+  assert.deepEqual(await page.frames()[1].locator('input').evaluateAll(xs => xs.map(x => x.checked)),
+    [false, true, true, false, true]);
+});
+
+test('quiz: custom options use zero index, avoid prefix guesses and skip unrelated dialogs', async t => {
+  const { page, check } = await course(t, `<div class="TiMu"><span class="title">题目</span>
+    <ul class="Zy_ulTop"><li onclick="this.classList.toggle('check_answer_dx')">A. 甲</li>
+    <li onclick="this.classList.toggle('check_answer_dx')">B. 乙</li></ul></div>
+    <a class="Btn_blue_1" onclick="turns++">提 交</a>
+    <div role="dialog">删除记录？<button onclick="turns+=10">确定</button></div>`);
+  await enableQuiz(page, { 题目扩展: 1, 题目: 0 });
+  await check(15, 1);
+  assert.equal(await page.locator('li.check_answer_dx').textContent(), 'A. 甲');
+});
+
+test('quiz: unresolved question blocks submission until rendered, including fallback', async t => {
+  const { page, check } = await course(t, `<div class="TiMu"><span class="title">判断</span>
+    <label><input type="radio" name="x">对</label><label><input type="radio" name="x">错</label></div>
+    <div class="TiMu" id="late"></div><button type="submit" onclick="turns++">提交</button>`);
+  await enableQuiz(page, { 判断: '错误' });
+  await check(9, 0);
+  await page.evaluate(() => {
+    document.querySelector('#late').innerHTML = '<b class="title">未知题</b><input type="radio">';
+  });
+  await check(12, 1);
+  assert.equal(await page.locator('input').nth(1).isChecked(), true);
+  assert.equal(await page.locator('input').nth(2).isChecked(), true);
+});
+
+
+test('quiz: ignore another form, hidden result templates and inactive quiz frames', async t => {
+  const { page, check } = await course(t, `<form><button onclick="turns+=100;return false">提交</button></form>
+    <iframe hidden src="/inactive"></iframe><div hidden class="submit-success"></div>
+    <form><div class="TiMu"><span class="Zy_TItle">1. (单选题, 5.0分) 题目</span>
+      <input type="radio" name="a"><input type="radio" name="a"><span hidden class="right_answer">正确答案：A</span></div>
+    <button onclick="turns++;return false">提交</button></form>`, 'mooc1.chaoxing.com', {
+      '/inactive': '<div class="TiMu"><input type="radio"></div><button onclick="top.turns+=10">提交</button>'
+    });
+  await enableQuiz(page, { 题目: 1 });
+  await check(12, 1);
+  assert.equal(await page.locator('input[name=a]').last().isChecked(), true);
+  assert.equal(await page.evaluate(() => localStorage.getItem('dsl_qbank_' + location.hostname)), null);
+});
+
+test('quiz: partial results with static options never trigger guesses or pollute the bank', async t => {
+  const { page, check } = await course(t, `<div class="TiMu"><div class="title">有效</div>
+    <div class="option" onclick="turns++">A. 甲</div><div class="answer_p">正确答案：A</div></div>
+    <div class="TiMu"><div class="title">保密</div><div class="option" onclick="turns++">A. 对</div>
+      <div class="answer_p">我的答案：A 正确答案：未公布</div></div>`);
+  await enableQuiz(page);
+  await check(9, 0);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname])), {
+    有效: { type: 'index', index: 0 }
+  });
+  await page.evaluate(() => { window.confirm = () => true; document.getElementById('dsl-helper-clearbank').click(); });
+  await check(6, 0);
+  assert.equal(await page.evaluate(() => localStorage.getItem('dsl_qbank_' + location.hostname)), null);
+});
+
+test('quiz: a new paper in the same document has its own submit state', async t => {
+  const { page, check } = await course(t, `<section><div class="questionLi"><b class="title">第一题</b>
+    <input type="radio"></div></section><button onclick="turns++">交卷</button>`);
+  await enableQuiz(page);
+  await check(9, 1);
+  await page.evaluate(() => {
+    document.querySelector('section').innerHTML = '<div class="questionLi"><b class="title">第二题</b><input type="text"></div>';
+  });
+  await enableQuiz(page, { 第二题: '乙' });
+  await check(12, 2);
+  assert.equal(await page.locator('section input').inputValue(), '乙');
+});
+
+test('quiz: manual submit with auto-next paused saves delayed feedback and resumes once', async t => {
+  const { page, check } = await course(t, next + `<div class="TiMu"><b class="title">【填空题】字母</b>
+    <input type="text"><button id="manual" onclick="setTimeout(() => this.parentNode.innerHTML =
+    '<b class=title>【填空题】字母</b><span class=right_answer>正确答案：B</span>', 4800)">提交</button></div>`);
+  await check(6, 0);
+  await page.evaluate(() => document.getElementById('manual').click());
+  await check(6, 0);
+  await check(9, 1);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname])), {
+    字母: { type: 'text', value: 'B' }
+  });
+});
+
+test('quiz: an outer quiz heading does not hold playback after a graded frame returns', async t => {
+  const { page, check } = await course(t, next + '<h2 class="preview_title">章节测验</h2><iframe src="/work"></iframe>',
+    'mooc1.chaoxing.com', {
+      '/work': '<div class="TiMu"><input type="radio"></div>',
+      '/graded': `<div class="mark_item"><b class="mark_name">甲</b>
+        <div class="mark_answer">我的答案：B <span>回答正确</span></div></div>
+        <div class="mark_item"><b class="mark_name">乙</b>
+        <div class="mark_answer">我的答案：C 回答错误</div></div>`
+    });
+  await check(9, 0);
+  await page.frames()[1].goto('https://mooc1.chaoxing.com/graded');
+  await check(12, 1);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname])), {
+    甲: { type: 'index', index: 1 }
+  });
+});
+
+for (const host of ['www.ulearning.cn', 'u.unipus.cn']) {
+  test('quiz: shared question-box on ' + host + ' uses the right source and emits only one submit', async t => {
+    const { page, check } = await course(t, `<div class="question-box"><div class="stem">字母</div>
+      <input type="radio" name="a"><input type="radio" name="a"></div>
+      <button class="btn-submit" onclick="turns++">Submit</button>`, host);
+    await page.evaluate(() => {
+      localStorage.dsl_autonext = '0';
+      window._courseHelperAnswerSource = {
+        getAnswer: q => q.platform === location.hostname.split('.')[1] ? 1 : 0
+      };
+    });
+    await enableQuiz(page);
+    await check(12, 1);
+    assert.equal(await page.locator('input[name=a]').last().isChecked(), true);
+  });
+}
+
+test('quiz: panel switches drive fill, confirmation, late feedback and the next chapter', async t => {
+  const { page, check } = await course(t, next + `<section id="work"><div class="TiMu">
+    <h3 class="Zy_TItle">1. 【单选题】颜色</h3><input type="radio" name="opt"><input type="radio" name="opt">
+    </div><a class="Btn_blue_1" onclick="document.getElementById('dialog').hidden=false">提交</a>
+    <div id="dialog" role="dialog" hidden>确认提交？
+    <button onclick="window.turns+=10;setTimeout(() => document.querySelector('#work').innerHTML =
+    '<div class=TiMu><h3 class=Zy_TItle>颜色</h3><span class=Py_answer>我的答案：A 正确答案：B</span></div>', 4100)">确定</button></div></section>`);
+  await page.evaluate(() => {
+    document.getElementById('dsl-helper-btn').click();
+    document.getElementById('dsl-helper-autoanswer').click();
+  });
+  await check(9, 0);
+  assert.equal(await page.locator('input[name=opt]').first().isChecked(), true);
+  await page.evaluate(() => document.getElementById('dsl-helper-autosubmit').click());
+  await check(9, 10);
+  await check(15, 11);
+  assert.equal(await page.locator('#dsl-helper-bankcount').textContent(), '本地积累 1 道题');
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname])), {
+    颜色: { type: 'index', index: 1 }
+  });
+});

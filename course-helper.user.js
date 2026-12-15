@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.5.7
+// @version      0.5.8
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，需配合题库/规则使用）
 // @author       1016149993-a11y
 // @license      MIT
@@ -55,7 +55,7 @@
   var lastQuizTipAt = 0, lastEndedAt = 0, lastActionLocal = 0, noVideoTicks = 0;
   var SPEEDS = [0.5, 1, 1.25, 1.5, 1.75, 2, 3, 4, 8, 16];
 
-  // 各平台题目页 DOM 特征（用于自动连播时暂停，不是自动答题）
+  // 额外的题目页特征只用于暂停连播，答题还需识别独立的题目容器。
   var QUIZ_SELECTORS = {
     ulearning: '.question-setting-panel, .question-area, .question-wrapper, .question-box, .quiz-wrapper, .exam-container, .test-container, .task-question, .question-list, .question-main',
     chaoxing: '.questionLi, .Zy_TItle, .Zy_Topic, .chaoxingquiz, #chaoxingquiz, .cxQuize, .jobQuize, .preview_title, .pd_title, .subNav_u, .Zy_TItle_c, .TiMu, .Py_Tk, .tkTitle, .topic-list, .questionBox',
@@ -264,15 +264,10 @@
         if (!bank) return { type: 'unknown' };
         var text = (question.text || '').replace(/\s+/g, ' ').trim();
         if (!text) return { type: 'unknown' };
-        // 精确匹配
-        if (bank[text]) return normalizeAnswer(bank[text]);
-        // 去掉首尾数字编号等干扰后匹配
-        var key2 = text.replace(/^\s*[\d一二三四五六七八九十]+[\.、]\s*/, '');
-        if (key2 !== text && bank[key2]) return normalizeAnswer(bank[key2]);
-        // 前 30 字模糊匹配（题库 key 通常以题目开头）
-        var head = text.slice(0, 30);
+        if (Object.prototype.hasOwnProperty.call(bank, text)) return normalizeAnswer(bank[text]);
+        // 兼容带题号的旧题库，禁止只按前缀猜题。
         for (var k in bank) {
-          if (k.indexOf(head) === 0 || head.indexOf(k) === 0) return normalizeAnswer(bank[k]);
+          if (Object.prototype.hasOwnProperty.call(bank, k) && questionKey(k) === text) return normalizeAnswer(bank[k]);
         }
         return { type: 'unknown' };
       }
@@ -301,14 +296,20 @@
       var p = localStorage.getItem(localBankKey());
       if (!p) return {};
       var o = JSON.parse(p);
-      return (o && typeof o === 'object') ? o : {};
+      return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
     } catch (e) { return {}; }
   }
 
   function saveLocalBank(bank) {
     try {
       localStorage.setItem(localBankKey(), JSON.stringify(bank));
+      return true;
     } catch (e) { dbg('保存题库失败', e); }
+  }
+
+  function refreshBankInfo() {
+    var el = document.getElementById(PANEL_ID + '-bankcount');
+    if (el) el.textContent = '本地积累 ' + Object.keys(loadLocalBank()).length + ' 道题';
   }
 
   function mergeQuestionBank() {
@@ -334,252 +335,266 @@
     return firstOptionSource();
   }
 
-  // 从页面提取各题正确答案并写入本地题库
-  function collectAnswersFromPage(doc, platform) {
-    var bank = loadLocalBank();
-    var count = 0;
-    try {
-      var questions = findQuestionsForCollect(doc, platform);
-      for (var i = 0; i < questions.length; i++) {
-        var q = questions[i];
-        var text = getQuestionText(q);
-        if (!text) continue;
-        var ans = extractCorrectAnswer(q, platform);
-        if (ans && ans.type !== 'unknown') {
-          bank[text] = ans;
-          count++;
-        }
-      }
-      if (count) {
-        saveLocalBank(bank);
-        dbg('已积累', count, '道题到本地题库');
-      }
-    } catch (e) { dbg('收集答案异常', e); }
-    return count;
+  var QUESTION_ROOTS = {
+    chaoxing: '.questionLi, .TiMu, .singleQuesId, .mark_item, .questionBox, .question-item, .question-box',
+    ulearning: '.question-setting-panel, .question-area, .question-wrapper, .question-box, .task-question',
+    unipus: '.question-box, .question-item, .question-wrap, .question-container'
+  };
+  var STEM = '.Zy_TItle, .Zy_Title, .Zy_TItle_c, .mark_name, .question-stem, .title, .question-title, .topic-title, .stem, .q-stem, .questionName, .question-name, .tkTitle';
+  var CORRECT = '.right_answer, .rightAnswer, .right-answer, .answerRight, .answer-right, .correct-answer, .correctAnswer';
+  var REVIEW = '.mark_answer, .Py_answer, .answer_p, .answer, .result, .answer-analysis, .answerDiv';
+  var CHOICES = '.Zy_ulTop > li, .Zy_ulBottom > li, .stem_answer > li, .answerBg, .option, .optionItem, .question-option, .answer-item, [role="radio"], [role="checkbox"]';
+  var WRITABLE = 'input[type="text"], textarea, input:not([type]), [contenteditable="true"]';
+  var NATIVE = 'input[type="radio"], input[type="checkbox"]';
+  var quizStates = new WeakMap();
+  var savedReviews = new WeakMap();
+
+  function findQuestions(doc, platform) {
+    var selector = QUESTION_ROOTS[platform];
+    if (!selector) return [];
+    var nodes = doc.querySelectorAll(selector);
+    if (!nodes.length) {
+      if (platform === 'chaoxing') nodes = doc.querySelectorAll('.Py_Tk, .Zy_Topic');
+      if (platform === 'unipus') nodes = doc.querySelectorAll('.question-content');
+    }
+    // 一些外层容器包着整套试卷，只处理每道题一次。
+    return Array.prototype.filter.call(nodes, function (el) {
+      return !el.querySelector(selector);
+    });
   }
 
-  function findQuestionsForCollect(doc, platform) {
-    if (platform === 'chaoxing') return doc.querySelectorAll('.questionLi, .TiMu, .Zy_TItle, .Py_Tk');
-    if (platform === 'ulearning') return doc.querySelectorAll('.question-setting-panel, .question-area, .question-wrapper, .question-box');
-    if (platform === 'unipus') return doc.querySelectorAll('.question-box, .question-item, .question-content, .question-wrap');
-    return [];
+  function questionKey(text) {
+    return text.replace(/\s+/g, ' ').trim()
+      .replace(/^(?:(?:第?\d+[.．、题](?!\d)|[（(]\d+[）)]|[【[(（](?:单项?选择|多项?选择|单选|多选|判断|填空|简答)题?(?:\s*[,，]\s*\d+(?:\.\d+)?\s*分)?[】\])）])\s*)+/, '')
+      .replace(/\s*[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]\s*$/, '').trim();
   }
 
-  // 提取正确答案。平台差异大，目前先覆盖学习通常见情况，其他平台逐步扩展。
-  function extractCorrectAnswer(qEl, platform) {
-    try {
-      if (platform === 'chaoxing') return extractCorrectAnswerChaoxing(qEl);
-      if (platform === 'ulearning') return extractCorrectAnswerUlearning(qEl);
-      if (platform === 'unipus') return extractCorrectAnswerUnipus(qEl);
-    } catch (e) {}
+  function getQuestionText(q) {
+    var title = q.querySelector(STEM);
+    if (title) return questionKey(title.textContent);
+    var copy = q.cloneNode(true);
+    copy.querySelectorAll([CHOICES, WRITABLE, CORRECT, REVIEW, 'label, ul, input, button, script, style'].join(',')).forEach(function (el) {
+      el.remove();
+    });
+    return questionKey(copy.textContent);
+  }
+
+  function choices(q) {
+    var native = q.querySelectorAll(NATIVE);
+    if (native.length) return Array.prototype.slice.call(native);
+    return Array.prototype.filter.call(q.querySelectorAll(CHOICES), function (el) {
+      return !el.querySelector(CHOICES);
+    });
+  }
+
+  function optionText(value) {
+    var text = value.trim().replace(/^[A-H][、.．:：\s]+/i, '').trim();
+    if (/^(对|正确|√|✓|true)$/i.test(text)) return '对';
+    if (/^(错|错误|×|✗|false)$/i.test(text)) return '错';
+    return text;
+  }
+
+  function choiceAnswer(value, items) {
+    var letters = value.replace(/[\s,，、;；]/g, '');
+    if (/^[A-H]+$/.test(letters) && !/(.).*\1/.test(letters)) {
+      var ids = letters.split('').map(function (c) { return c.charCodeAt(0) - 65; });
+      return ids.length === 1 ? { type: 'index', index: ids[0] } : { type: 'multiple', indexes: ids };
+    }
+    var target = optionText(value);
+    for (var i = 0; i < items.length; i++) {
+      var el = items[i], label = (el.labels && el.labels[0]) || el.closest('li, label, .option') || el;
+      if (target && optionText(label.textContent) === target) return { type: 'index', index: i };
+    }
     return { type: 'unknown' };
   }
 
-  function extractCorrectAnswerChaoxing(qEl) {
-    // 1. 找“正确答案”元素
-    var right = qEl.querySelector('.right_answer, .answer_p, .right-answer, .answerRight, .answer-right, .answer');
-    if (!right) return { type: 'unknown' };
-    var rightText = right.textContent.replace(/\s+/g, ' ').trim();
-    if (!rightText) return { type: 'unknown' };
+  function visible(el) {
+    return el.getClientRects().length > 0 && el.ownerDocument.defaultView.getComputedStyle(el).visibility !== 'hidden';
+  }
 
-    // 2. 提取选项文本并匹配
-    var options = qEl.querySelectorAll('.option, .optionItem, .answer_d, label');
-    if (options.length) {
-      for (var i = 0; i < options.length; i++) {
-        var optText = options[i].textContent.replace(/\s+/g, ' ').trim();
-        if (optText && (rightText.indexOf(optText) === 0 || optText.indexOf(rightText) === 0 || rightText === optText)) {
-          return { type: 'index', index: i };
+  // 仅在该题明确判对时，才允许把“我的答案”当作正确答案。
+  function extractCorrectAnswer(q) {
+    var right = Array.prototype.find.call(q.querySelectorAll(CORRECT), visible);
+    var raw = right ? (right.innerText || right.textContent) : '';
+    if (!raw.trim()) {
+      var blocks = q.querySelectorAll(REVIEW), verified = '';
+      for (var i = 0; i < blocks.length; i++) {
+        if (!visible(blocks[i])) continue;
+        var match = blocks[i].innerText.match(/(?:正确|参考|标准)答案\s*[：:]?\s*([\s\S]+)/);
+        if (match) { raw = match[1]; break; }
+        var own = blocks[i].innerText.match(/我的答案\s*[：:]\s*([\s\S]+?)\s*(?:回答正确|答案正确)\s*$/);
+        if (own) verified = own[1];
+      }
+      if (!raw.trim()) raw = verified;
+    }
+    var value = raw.replace(/^\s*(?:正确|参考|标准)?答案\s*[：:]?\s*/, '')
+      .split(/我的答案|学生答案|答案解析|解析[：:]|得分[：:]/)[0].trim();
+    if (!value || /^(暂无|未公布|未公开|未显示|不显示|不公开|不公布|隐藏|我的答案|学生答案|教师未|老师未)/.test(value)) return null;
+    var title = q.querySelector(STEM);
+    if (!title || !/填空|简答/.test(title.textContent)) {
+      var answer = choiceAnswer(value, choices(q));
+      if (answer.type !== 'unknown') return answer;
+    }
+    return { type: 'text', value: value };
+  }
+
+  function collectAnswersFromPage(info) {
+    var bank, updates = [];
+    info.questions.forEach(function (q, i) {
+      var answer = info.answers[i];
+      if (!answer) return;
+      var text = getQuestionText(q);
+      if (!text || text === '__proto__') return;
+      var key = JSON.stringify([text, answer]);
+      if (savedReviews.get(q) === key) return;
+      if (!bank) bank = loadLocalBank();
+      bank[text] = answer;
+      updates.push({ el: q, key: key });
+    });
+    if (!updates.length || !saveLocalBank(bank)) return;
+    updates.forEach(function (u) { savedReviews.set(u.el, u.key); });
+    refreshBankInfo();
+    dbg('已保存正确答案', updates.length);
+  }
+
+  var SELECTED = '.checked, .selected, .active, .cur, .on, .check_answer, .check_answer_dx, .check_answer_duo, .dx_check, .duo_check, [aria-checked="true"]';
+  function selected(el) {
+    if (el.matches(NATIVE)) return el.checked;
+    return el.matches(SELECTED) || !!el.querySelector(SELECTED);
+  }
+
+  function applyAnswer(q, answer) {
+    var items = choices(q), fallback = answer.type === 'unknown';
+    if (items.length) {
+      if (fallback && items.some(selected)) return true;
+      if (answer.type === 'text') answer = choiceAnswer(answer.value, items);
+      var ids = fallback ? [0] : answer.type === 'index' ? [answer.index] : answer.indexes;
+      if (!Array.isArray(ids) || !ids.length || !ids.every(function (i) {
+        return Number.isInteger(i) && i >= 0 && i < items.length;
+      })) return false;
+      var multi = items[0].matches('input[type="checkbox"], [role="checkbox"]') ||
+        /多选|多项选择/.test((q.querySelector(STEM) || q).textContent);
+      if (!multi && ids.length > 1) return false;
+      items.forEach(function (el, i) {
+        var want = ids.indexOf(i) >= 0;
+        if ((want || multi) && want !== selected(el) && !el.disabled) {
+          var target = el.matches(NATIVE) ? el : el.querySelector('.after, .before, [onclick]') || el;
+          target.click();
         }
+      });
+      return items.every(function (el, i) { return selected(el) === (ids.indexOf(i) >= 0); });
+    }
+    var inputs = Array.prototype.filter.call(q.querySelectorAll(WRITABLE), function (el) {
+      return !el.disabled && !el.readOnly && el.getClientRects().length;
+    });
+    if (!inputs.length || (!fallback && (answer.type !== 'text' || inputs.length > 1))) return false;
+    return inputs.every(function (el) {
+      var prop = el.isContentEditable ? 'textContent' : 'value';
+      var value = fallback ? '1' : answer.value;
+      if (!value || !value.trim()) return false;
+      if (!el[prop].trim()) {
+        var win = el.ownerDocument.defaultView;
+        var setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), prop);
+        if (setter && setter.set) setter.set.call(el, value);
+        else el[prop] = value;
+        el.dispatchEvent(new win.Event('input', { bubbles: true }));
+        el.dispatchEvent(new win.Event('change', { bubbles: true }));
       }
-    }
-
-    // 3. 选项只显示 A/B/C/D 时，按首字母映射
-    var letterMap = { 'A': 0, 'B': 1, 'C': 2, 'D': 3, 'E': 4, 'F': 5 };
-    var m = rightText.match(/[ABCDEF]/);
-    if (m && letterMap[m[0]] !== undefined) {
-      var idx = letterMap[m[0]];
-      // 校验该位置是否有 radio/checkbox
-      var allRadios = qEl.querySelectorAll('input[type="radio"], input[type="checkbox"]');
-      if (idx < allRadios.length) return { type: 'index', index: idx };
-    }
-
-    // 4. 按文本答案处理（填空题）
-    var val = rightText.replace(/^正确答案[：:]?\s*/i, '').replace(/^答案[：:]?\s*/i, '');
-    if (val) return { type: 'text', value: val };
-    return { type: 'unknown' };
+      return fallback ? !!el[prop].trim() : el[prop] === value;
+    });
   }
 
-  function extractCorrectAnswerUlearning(qEl) {
-    // 优学院常见：提交后正确答案显示在 .right-answer / .correct 中
-    var right = qEl.querySelector('.right-answer, .correct, .answer, .result, .correct-answer');
-    if (!right) return { type: 'unknown' };
-    var rightText = right.textContent.replace(/\s+/g, ' ').trim();
-    if (!rightText) return { type: 'unknown' };
-
-    var options = qEl.querySelectorAll('.option, .question-option, label');
-    for (var i = 0; i < options.length; i++) {
-      var optText = options[i].textContent.replace(/\s+/g, ' ').trim();
-      if (optText && rightText.indexOf(optText) !== -1) {
-        return { type: 'index', index: i };
-      }
+  var DIALOG = '#confirmSubWin, .submit-confirm, [role="dialog"], .modal, .layui-layer, .popDiv';
+  function actionButton(root, confirm, questions) {
+    var form = questions && questions.length && questions[0].closest('form');
+    var buttons = root.querySelectorAll('button, a, input[type="submit"], input[type="button"], [role="button"], .btn-submit, .submit-btn, .btn_submit, .preview_submit, .Btn_blue_1, .Btn_blue_2, .Btn_cx, #popok, [onclick]');
+    for (var i = 0; i < buttons.length; i++) {
+      var el = buttons[i];
+      if (el.matches(':disabled, .disabled, [aria-disabled="true"]') || !visible(el)) continue;
+      if (!confirm && (el.closest(DIALOG) || (el.closest('form') && el.closest('form') !== form))) continue;
+      var label = ((el.tagName === 'INPUT' ? el.value : el.textContent.trim()) || el.getAttribute('aria-label') || '').replace(/\s+/g, '');
+      if (confirm ? /^(确定|确认|提交|确定提交|确认提交|交卷|OK)$/i.test(label) :
+        /^(提交(答案|作业|试卷|测验|答卷|测试)?|交卷|Submit)$/i.test(label)) return el;
     }
-    return { type: 'text', value: rightText };
+    return null;
   }
 
-  function extractCorrectAnswerUnipus(qEl) {
-    var right = qEl.querySelector('.right-answer, .correct, .answer, .result');
-    if (!right) return { type: 'unknown' };
-    var rightText = right.textContent.replace(/\s+/g, ' ').trim();
-    if (!rightText) return { type: 'unknown' };
-
-    var options = qEl.querySelectorAll('.option, .answer-item, label');
-    for (var i = 0; i < options.length; i++) {
-      var optText = options[i].textContent.replace(/\s+/g, ' ').trim();
-      if (optText && rightText.indexOf(optText) !== -1) {
-        return { type: 'index', index: i };
-      }
+  function confirmSubmission(doc, state) {
+    if (state.confirmed || Date.now() - state.sent > 15000) return;
+    var dialogs = doc.querySelectorAll(DIALOG);
+    for (var i = 0; i < dialogs.length; i++) {
+      var dlg = dialogs[i];
+      if (!/提交|交卷/.test(dlg.textContent) || /未(答|作答|完成)|漏答/.test(dlg.textContent)) continue;
+      var ok = actionButton(dlg, true);
+      if (!ok) continue;
+      state.confirmed = true;
+      ok.click();
+      return;
     }
-    return { type: 'text', value: rightText };
   }
 
-  // 提取题目文本（优先题目主干元素，回退到整个题目容器）
-  function getQuestionText(qEl) {
-    try {
-      var title = qEl.querySelector('.Zy_TItle, .Zy_TItle_c, .title, .question-title, .topic-title, .stem, .q-stem, .questionName, .question-name');
-      if (title) return title.textContent.replace(/\s+/g, ' ').trim();
-      return qEl.textContent.replace(/\s+/g, ' ').trim();
-    } catch (e) { return ''; }
+  // 连续两轮读到相同的完整试卷后再提交。每轮重新检查开关、控件和按钮。
+  function autoAnswer(info) {
+    var doc = info.doc, questions = info.questions;
+    var state = quizStates.get(doc);
+    if (!autoAnswerEnabled() || !questions.length) {
+      if (state && !state.sent) quizStates.delete(doc);
+      return;
+    }
+    var texts = questions.map(getQuestionText), paper = JSON.stringify(texts);
+    if (state && state.sent && state.paper === paper) {
+      if (autoSubmitEnabled()) confirmSubmission(doc, state);
+      return;
+    }
+    var source = getAnswerSource(), ready = true, keys = [], guesses = 0;
+    questions.forEach(function (q, index) {
+      var text = texts[index];
+      if (info.answers[index]) { ready = false; return; }
+      var answer = normalizeAnswer(source.getAnswer({ text: text, platform: info.platform, type: 'unknown', el: q }));
+      if (answer.type === 'unknown') guesses++;
+      if (!applyAnswer(q, answer)) ready = false;
+      keys.push(answer);
+    });
+    if (!ready || !autoSubmitEnabled()) {
+      quizStates.delete(doc);
+      return;
+    }
+    var key = JSON.stringify(keys);
+    if (!state || state.paper !== paper || state.key !== key || state.first !== questions[0]) {
+      quizStates.set(doc, { key: key, paper: paper, first: questions[0] });
+      toast('已填写，等待提交' + (guesses ? '，' + guesses + ' 题未命中题库' : ''));
+      return;
+    }
+    var submit = actionButton(doc, false, questions);
+    if (!submit || !questions.every(function (q) { return q.isConnected; })) return;
+    state.sent = Date.now();
+    submit.click();
+    toast('已点击提交，等待平台返回结果');
   }
 
-  // 根据答案对象在题目容器上执行选择/填写
-  function applyAnswer(qEl, answer) {
-    if (!answer || answer.type === 'unknown') return false;
-    var changed = false;
-    if (answer.type === 'index') {
-      var radios = qEl.querySelectorAll('input[type="radio"]');
-      if (answer.index >= 0 && answer.index < radios.length && !radios[answer.index].checked) {
-        radios[answer.index].click(); changed = true;
-      }
-      var checks = qEl.querySelectorAll('input[type="checkbox"]');
-      if (!changed && answer.index >= 0 && answer.index < checks.length && !checks[answer.index].checked) {
-        checks[answer.index].click(); changed = true;
-      }
-    }
-    if (answer.type === 'multiple') {
-      var checks2 = qEl.querySelectorAll('input[type="checkbox"]');
-      for (var i = 0; i < answer.indexes.length; i++) {
-        var idx = answer.indexes[i];
-        if (idx >= 0 && idx < checks2.length && !checks2[idx].checked) {
-          checks2[idx].click(); changed = true;
+  // 只由能访问试卷的最外层脚本处理，避免父子帧同时作答或提交。
+  function syncQuizzes(docs) {
+    try { if (window !== window.parent && window.parent.document) return; } catch (e) {}
+    var waiting = false, found = false;
+    docs.forEach(function (doc) {
+      try {
+        var info = quizInfo(doc);
+        if (!info) { quizStates.delete(doc); return; }
+        if (!info.questions.length) { quizStates.delete(doc); return; }
+        found = true;
+        collectAnswersFromPage(info);
+        if (isQuizDone(info)) {
+          quizStates.delete(doc);
+        } else {
+          waiting = true;
+          autoAnswer(info);
         }
-      }
-    }
-    if (answer.type === 'text') {
-      var inputs = qEl.querySelectorAll('input[type="text"], textarea, input:not([type])');
-      for (var j = 0; j < inputs.length; j++) {
-        if (!inputs[j].value) { inputs[j].value = answer.value; changed = true; break; }
-      }
-    }
-    return changed;
-  }
-
-  // 兜底策略：单选/多选选第一个未选项，填空填占位符
-  function fallbackFirstOption(qEl) {
-    var changed = false;
-    var radios = qEl.querySelectorAll('input[type="radio"]');
-    if (radios.length && !qEl.querySelector('input[type="radio"]:checked')) {
-      radios[0].click(); changed = true;
-    }
-    var checks = qEl.querySelectorAll('input[type="checkbox"]');
-    if (checks.length && !qEl.querySelector('input[type="checkbox"]:checked')) {
-      checks[0].click(); changed = true;
-    }
-    var inputs = qEl.querySelectorAll('input[type="text"], textarea, input:not([type])');
-    for (var i = 0; i < inputs.length; i++) {
-      if (!inputs[i].value) { inputs[i].value = '1'; changed = true; }
-    }
-    return changed;
-  }
-
-  // 通用提交：匹配常见提交按钮，点击后清除暂停
-  function maybeSubmit(doc) {
-    if (!autoSubmitEnabled()) return false;
-    var submitBtn = doc.querySelector('.Zy_bottom input[value="提交"], .Zy_bottom button, .preview_submit, .Btn_cx, .Btn_blue_2, .btn_submit, .Btn_blue_1, .btn-submit, .submit-btn, input[type="submit"], button[type="submit"]');
-    if (!submitBtn) return false;
-    try {
-      submitBtn.click();
-      setQuizPaused(false);
-      toast('已自动提交答案');
-      dbg('已点击提交按钮');
-      return true;
-    } catch (e) { return false; }
-  }
-
-  // 自动答题入口。按平台调用对应的答题器；答题器内部使用 getAnswerSource() 获取答案。
-  function autoAnswer() {
-    if (!autoAnswerEnabled()) return false;
-    var q = detectQuizPage();
-    if (!q || isQuizDone(q)) return false;
-    try {
-      var source = getAnswerSource();
-      var changed = false;
-      if (q.platform === 'chaoxing') changed = answerChaoxing(q.doc, source);
-      else if (q.platform === 'ulearning') changed = answerUlearning(q.doc, source);
-      else if (q.platform === 'unipus') changed = answerUnipus(q.doc, source);
-      else { dbg('未支持的题目页平台，跳过自动答题：', q.platform); return false; }
-      if (changed) {
-        toast('已自动选择答案（源：' + source.name + '），准备提交');
-        setTimeout(function () { maybeSubmit(q.doc); }, 800);
-      }
-      return changed;
-    } catch (e) { dbg('自动答题异常', e); }
-    return false;
-  }
-
-  // 学习通答题器：遍历题目，先查询答案源，无答案则兜底选首个选项
-  function answerChaoxing(doc, source) {
-    var questions = doc.querySelectorAll('.questionLi, .TiMu, .Zy_TItle, .Py_Tk');
-    if (!questions.length) { dbg('学习通题目页未识别到题目'); return false; }
-    var changed = false;
-    questions.forEach(function (q) {
-      var text = getQuestionText(q);
-      var answer = source.getAnswer({ text: text, platform: 'chaoxing', type: 'unknown', el: q });
-      if (applyAnswer(q, answer)) { changed = true; return; }
-      // 题库源未命中时回退兜底
-      if (fallbackFirstOption(q)) { changed = true; dbg('学习通：题库未命中，兜底作答'); }
+      } catch (e) { dbg('处理题目异常', e); }
     });
-    if (changed) dbg('学习通：已自动作答');
-    return changed;
-  }
-
-  // 优学院答题器
-  function answerUlearning(doc, source) {
-    var questions = doc.querySelectorAll('.question-setting-panel, .question-area, .question-wrapper, .question-box');
-    if (!questions.length) { dbg('优学院题目页未识别到题目'); return false; }
-    var changed = false;
-    questions.forEach(function (q) {
-      var text = getQuestionText(q);
-      var answer = source.getAnswer({ text: text, platform: 'ulearning', type: 'unknown', el: q });
-      if (applyAnswer(q, answer)) { changed = true; return; }
-      if (fallbackFirstOption(q)) { changed = true; dbg('优学院：题库未命中，兜底作答'); }
-    });
-    if (changed) dbg('优学院：已自动作答');
-    return changed;
-  }
-
-  // U校园/WeLearn 答题器
-  function answerUnipus(doc, source) {
-    var questions = doc.querySelectorAll('.question-box, .question-item, .question-content, .question-wrap');
-    if (!questions.length) { dbg('U校园题目页未识别到题目'); return false; }
-    var changed = false;
-    questions.forEach(function (q) {
-      var text = getQuestionText(q);
-      var answer = source.getAnswer({ text: text, platform: 'unipus', type: 'unknown', el: q });
-      if (applyAnswer(q, answer)) { changed = true; return; }
-      if (fallbackFirstOption(q)) { changed = true; dbg('U校园：题库未命中，兜底作答'); }
-    });
-    if (changed) dbg('U校园：已自动作答');
-    return changed;
+    if (!waiting && isQuizPaused()) {
+      var shell = !found && detectQuizPage();
+      if (!shell || isQuizDone(shell)) setQuizPaused(false);
+    }
   }
 
   // 判断章节条目是否是"当前章节"：自身或近邻祖先带选中态样式/属性
@@ -628,54 +643,51 @@
   }
 
   // ---------- 题目页检测（连播暂停与自动答题用） ----------
-  // 跨平台识别学习通 / 优学院 / U校园 的题目页，返回首次命中的信息对象；
-  // 不是题目页或已检测不到时返回 null。
-  function detectQuizPage() {
-    var docs = frameDocs();
-    var urlHint = /\/(quiz|exam|test|work)(\/|_|\.|$)/i.test(location.pathname) ||
-                  /(quiz|exam|test|work|question)/i.test(document.title || '');
-    for (var i = 0; i < docs.length; i++) {
-      var d = docs[i];
-      for (var platform in QUIZ_SELECTORS) {
-        if (d.querySelector(QUIZ_SELECTORS[platform])) {
-          return { doc: d, platform: platform, reason: 'selector' };
-        }
-      }
-      // 通用兜底：URL 疑似题目页且页面存在单选/多选/填空等作答元素
-      if (urlHint && (
-        d.querySelector('input[type="radio"], input[type="checkbox"]') ||
-        d.querySelector('.option, .answer, [class*="question"], [id*="question"], textarea, select')
-      )) {
-        return { doc: d, platform: 'generic', reason: 'url+options' };
-      }
+  function quizInfo(doc) {
+    if (!doc.defaultView) return null;
+    for (var frame = doc.defaultView.frameElement; frame; frame = frame.ownerDocument.defaultView.frameElement) {
+      if (!visible(frame)) return null;
+    }
+    var platform = isChaoxing ? 'chaoxing' : /unipus\.cn$/.test(location.hostname) ? 'unipus' : 'ulearning';
+    if (doc.querySelector(QUESTION_ROOTS[platform] + ', ' + QUIZ_SELECTORS[platform])) {
+      var questions = findQuestions(doc, platform);
+      return { doc: doc, platform: platform, questions: questions, answers: questions.map(extractCorrectAnswer) };
+    }
+    if (/\/(quiz|exam|test|work)(\/|_|\.|$)/i.test(doc.URL) &&
+        doc.querySelector('.option, .answer, [class*="question"], textarea, form input[type="radio"], form input[type="checkbox"]')) {
+      return { doc: doc, platform: 'generic', questions: [], answers: [] };
     }
     return null;
   }
 
-  // 判断当前题目页是否已经作答/完成，已完成则允许继续推进
+  // 外层标题不能挡住内嵌试卷，已完成的试卷不能遮住另一份未完成的。
+  function detectQuizPage() {
+    var docs = frameDocs(), shell = null, done = null;
+    for (var i = 0; i < docs.length; i++) {
+      var info = quizInfo(docs[i]);
+      if (!info) continue;
+      if (!info.questions.length) { shell = shell || info; continue; }
+      if (!isQuizDone(info)) return info;
+      done = info;
+    }
+    return done || shell;
+  }
+
   function isQuizDone(info) {
-    if (!info || !info.doc) return false;
     var d = info.doc;
-    // 优学院：结果面板、完成标记、或"下一页"已出现但题目区已消失
-    if (info.platform === 'ulearning') {
-      if (d.querySelector('.test-result, .result-panel, .score, .correct-rate, .finished, .completed, .submit-success')) return true;
-      if (!d.querySelector('.question-setting-panel, .question-area, .question-wrapper') && d.querySelector('.next-page-btn.cursor')) return true;
-    }
-    // 学习通：提交按钮仍可见视为未提交；否则若出现分数/答案/完成标记视为已提交
-    if (info.platform === 'chaoxing') {
-      if (d.querySelector('.Zy_bottom input[value="提交"], .Zy_bottom button, .preview_submit, .Btn_cx, .Btn_blue_2, .btn_submit, .Btn_blue_1')) return false;
-      var bodyText = (d.body && d.body.textContent) || '';
-      if (/(\d{1,3}\s*分|已完成|答案正确|成绩[：:]?\s*\d|得分[：:]?\s*\d|100\s*分)/.test(bodyText)) return true;
-      if (d.querySelector('.right_answer, .answer_p, .right-answer, .answerRight, .answer-right, .complete-btn')) return true;
-    }
-    // U校园
-    if (info.platform === 'unipus') {
-      if (d.querySelector('.result, .score, .correct, .finished, .completed, .submit-success, .test-result')) return true;
-    }
-    // 通用兜底：提交成功/得分/完成等文案
-    var bodyText2 = (d.body && d.body.textContent) || '';
-    if (/(提交成功|已完成|得分|成绩|满分|100\s*分|答案正确|回答正确)/.test(bodyText2)) return true;
-    return false;
+    if (Array.prototype.some.call(d.querySelectorAll('.submit-success, .test-result, .result-panel, .correct-rate'), visible)) return true;
+    var results = info.answers.filter(Boolean);
+    if (results.length && results.length === info.questions.length) return true;
+    if (info.questions.some(function (q) {
+      return !!q.querySelector('input[type="radio"]:enabled, input[type="checkbox"]:enabled, textarea:enabled, input[type="text"]:enabled, [contenteditable="true"]');
+    }) || actionButton(d, false, info.questions)) return false;
+    if (results.length || Array.prototype.some.call(d.querySelectorAll('.complete-btn, .mark_answer, .finished, .completed'), visible)) return true;
+    if (info.questions.some(function (q) { return !!q.querySelector(CHOICES); })) return false;
+    if (info.platform === 'ulearning' && !info.questions.length && d.querySelector('.next-page-btn.cursor')) return true;
+    // “5 分”“满分 100 分”是题目分值，不能当作提交成功。
+    var text = info.questions.length ? info.questions.map(function (q) { return q.textContent; }).join(' ') :
+      (d.body && d.body.innerText) || '';
+    return /(提交成功|已提交|已完成|(?:得分|成绩)\s*[：:]\s*\d|答案正确|回答正确)/.test(text);
   }
 
   function setQuizPaused(paused, reason) {
@@ -694,7 +706,7 @@
       // 10 分钟自动过期，防止异常残留阻塞连播
       if (Date.now() - (o.at || 0) > 600000) { localStorage.removeItem(key); return false; }
       // 已经切页则不再暂停
-      if (o.href && o.href !== location.href) { localStorage.removeItem(key); return false; }
+      if (o.href && o.href !== location.href) return false;
       return true;
     } catch (e) { return false; }
   }
@@ -703,36 +715,6 @@
     if (Date.now() - lastQuizTipAt > 30000) {
       lastQuizTipAt = Date.now();
       toast('本页是题目页，请手动作答后继续');
-    }
-  }
-
-  // 监听提交按钮，点击后尝试恢复连播；使用事件委托避免动态渲染导致绑定失效
-  // 提交成功后尝试收集正确答案，积累到本地题库。
-  function watchQuizSubmission() {
-    var q = detectQuizPage();
-    if (!q) return;
-    if (!q.doc._dslQuizDelegated) {
-      q.doc._dslQuizDelegated = true;
-      q.doc.addEventListener('click', function (e) {
-        var target = e.target;
-        var isSubmit = false;
-        if (target.closest) {
-          isSubmit = !!target.closest('input[type="submit"], button[type="submit"], .btn-submit, .submit-btn, .Zy_bottom input, .Btn_cx, .btn_submit, .Btn_blue_1, .Btn_blue_2, .preview_submit, .savePaper');
-        }
-        if (!isSubmit && target.nodeName === 'INPUT') {
-          var type = target.getAttribute('type') || '';
-          if (/submit/i.test(type)) isSubmit = true;
-        }
-        if (isSubmit) {
-          // 延迟等待平台渲染结果/切换页面
-          setTimeout(function () {
-            setQuizPaused(false);
-            dbg('检测到提交按钮点击，清除题目页暂停');
-            // 尝试收集本次正确答案
-            collectAnswersFromPage(q.doc, q.platform);
-          }, 1500);
-        }
-      });
     }
   }
 
@@ -765,18 +747,13 @@
     var q = detectQuizPage();
     if (q) {
       if (!isQuizDone(q)) {
-        if (autoAnswerEnabled()) {
-          autoAnswer();
-          // 如果开启了自动提交，本轮已触发提交，下轮再看结果
-          if (autoSubmitEnabled()) return 'quiz';
-        }
+        if (autoAnswerEnabled() && autoSubmitEnabled()) return 'quiz';
         setQuizPaused(true, 'quiz');
         quizTip();
         return 'quiz';
       }
-      // 题目页但已作答/已完成，允许继续推进；同时收集正确答案
+      // 题目页但已作答/已完成，允许继续推进
       setQuizPaused(false);
-      collectAnswersFromPage(q.doc, q.platform);
     }
     // 1) 平台弹窗（统计/提示）挡路 → 点掉，下一轮继续
     for (i = 0; i < docs.length; i++) {
@@ -1051,17 +1028,13 @@
       if (!isQuizDone(q)) {
         cxReady = null;
         cxStatus('连播暂停，请完成本页题目');
-        if (autoAnswerEnabled()) {
-          autoAnswer();
-          if (autoSubmitEnabled()) return 'quiz';
-        }
+        if (autoAnswerEnabled() && autoSubmitEnabled()) return 'quiz';
         setQuizPaused(true, 'quiz');
         quizTip();
         return 'quiz';
       }
-      // 题目页但已作答/已完成，允许继续推进；同时收集正确答案
+      // 题目页但已作答/已完成，允许继续推进
       setQuizPaused(false);
-      collectAnswersFromPage(q.doc, q.platform);
     }
     readers = readers || new Map();
     var parts = completedCard(docs, vids, q, readers);
@@ -1146,17 +1119,13 @@
     var q = detectQuizPage();
     if (q) {
       if (!isQuizDone(q)) {
-        if (autoAnswerEnabled()) {
-          autoAnswer();
-          if (autoSubmitEnabled()) return;
-        }
+        if (autoAnswerEnabled() && autoSubmitEnabled()) return;
         setQuizPaused(true, 'quiz');
         quizTip();
         return;
       }
-      // 题目页但已作答/已完成，允许继续推进；同时收集正确答案
+      // 题目页但已作答/已完成，允许继续推进
       setQuizPaused(false);
-      collectAnswersFromPage(q.doc, q.platform);
     }
     // tick 驱动（endedVideo 为空）时做冷却，避免无视频页连续跳章；ended 触发不限制
     if (!endedVideo) {
@@ -1316,7 +1285,7 @@
       '<input type="checkbox" id="' + PANEL_ID + '-autonext">自动下一章节（连播）</label>' +
       (isChaoxing ? '<div id="' + PANEL_ID + '-status" style="font-size:12px;color:#555;margin:-5px 0 8px">正在检查连播状态…</div>' : '') +
       '<label style="display:flex;align-items:center;gap:6px;margin:0 0 6px;user-select:none;cursor:pointer">' +
-      '<input type="checkbox" id="' + PANEL_ID + '-autoanswer">自动答题（选首个选项）</label>' +
+      '<input type="checkbox" id="' + PANEL_ID + '-autoanswer">自动答题（无答案选首项或填 1）</label>' +
       '<label style="display:flex;align-items:center;gap:6px;margin:0 0 10px;user-select:none;cursor:pointer">' +
       '<input type="checkbox" id="' + PANEL_ID + '-autosubmit">自动提交</label>' +
       '<div style="margin:4px 0">章节</div>' +
@@ -1388,15 +1357,6 @@
       try { localStorage.setItem(SUBMIT_KEY, autoSubmitChk.checked ? '1' : '0'); } catch (e) {}
       toast(autoSubmitChk.checked ? '已开启自动提交' : '已关闭自动提交');
     });
-
-    function refreshBankInfo() {
-      var el = panel.querySelector('#' + PANEL_ID + '-bankcount');
-      if (!el) return;
-      var bank = loadLocalBank();
-      var n = 0;
-      for (var k in bank) if (bank.hasOwnProperty(k)) n++;
-      el.textContent = '本地积累 ' + n + ' 道题';
-    }
 
     panel.querySelector('#' + PANEL_ID + '-exportbank').addEventListener('click', function () {
       try {
@@ -1491,8 +1451,7 @@
     maybeCreate();
     var docs = scanDocs(), videos = allVideos(docs);
     videos.forEach(function (v) { watchVideo(v); });
-    watchQuizSubmission();
-    if (autoAnswerEnabled()) autoAnswer(); // 自动答题独立运行
+    syncQuizzes(docs);
     var enabled = autoNextEnabled() && !isQuizPaused();
     if (isChaoxing) {
       if (!enabled) {
