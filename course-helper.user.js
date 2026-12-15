@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.5.9
+// @version      0.5.10
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，需配合题库/规则使用）
 // @author       1016149993-a11y
 // @license      MIT
@@ -413,6 +413,22 @@
     return el.getClientRects().length > 0 && el.ownerDocument.defaultView.getComputedStyle(el).visibility !== 'hidden';
   }
 
+  function gradedWork(doc) {
+    return isChaoxing && /\/work\/selectWorkQuestionYiPiYue\/?$/i.test(doc.location.pathname);
+  }
+
+  // 部分批改页只公布逐题得分。必须同时读到本题分值和实际得分，半分不算正确。
+  function fullCreditChoice(q) {
+    if (!gradedWork(q.ownerDocument)) return null;
+    var parts = q.innerText.split(/我的答案\s*[：:]/);
+    if (parts.length !== 2) return null;
+    var max = parts[0].match(/[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[）)]/);
+    var result = parts[1].replace(/[\ue000-\uf8ff\s]/g, '').match(/^(对|错|正确|错误|√|×|[A-H,，、]+)(\d+(?:\.\d+)?)分/);
+    if (!max || !result || Number(max[1]) <= 0 || Number(result[2]) !== Number(max[1])) return null;
+    if (/^[A-H]/.test(result[1])) return choiceAnswer(result[1], []);
+    return { type: 'text', value: result[1] };
+  }
+
   // 仅在该题明确判对时，才允许把“我的答案”当作正确答案。
   function extractCorrectAnswer(q) {
     var right = Array.prototype.find.call(q.querySelectorAll(CORRECT), visible);
@@ -428,6 +444,7 @@
       }
       if (!raw.trim()) raw = verified;
     }
+    if (!raw.trim()) return fullCreditChoice(q);
     var value = raw.replace(/^\s*(?:正确|参考|标准)?答案\s*[：:]?\s*/, '')
       .split(/我的答案|学生答案|答案解析|解析[：:]|得分[：:]/)[0].trim();
     if (!value || /^(暂无|未公布|未公开|未显示|不显示|不公开|不公布|隐藏|我的答案|学生答案|教师未|老师未)/.test(value)) return null;
@@ -543,8 +560,29 @@
     return null;
   }
 
+  function submissionPrompt(doc) {
+    if (!isChaoxing) return null;
+    while (doc) {
+      var prompt = doc.getElementById('popcontent');
+      if (prompt && visible(prompt)) return prompt;
+      var frame = doc.defaultView.frameElement;
+      doc = frame && frame.ownerDocument;
+    }
+    return null;
+  }
+
   function confirmSubmission(doc, state) {
     if (state.confirmed || Date.now() - state.sent > 15000) return;
+    // 学习通把确认框放在试卷外层。只响应本次提交后出现的精确提示。
+    var prompt = submissionPrompt(doc);
+    if (prompt) {
+      var button = prompt.ownerDocument.getElementById('popok');
+      if (!button || !visible(button) || !/^确认提交[?？]$/.test(prompt.innerText.trim()) ||
+          button.innerText.trim() !== '确定' || button.matches(':disabled, .disabled, [aria-disabled="true"]')) return;
+      state.confirmed = true;
+      button.click();
+      return;
+    }
     var dialogs = doc.querySelectorAll(DIALOG);
     for (var i = 0; i < dialogs.length; i++) {
       var dlg = dialogs[i];
@@ -599,6 +637,7 @@
     var submit = actionButton(doc, false, questions);
     if (!submit) { quizStatus(status + ' · 等待提交按钮'); return; }
     if (!questions.every(function (q) { return q.isConnected; })) return;
+    if (submissionPrompt(doc)) return;
     state.sent = Date.now();
     quizStatus(status + ' · 等待平台返回结果');
     submit.click();
@@ -608,7 +647,7 @@
   // 只由能访问试卷的最外层脚本处理，避免父子帧同时作答或提交。
   function syncQuizzes(docs) {
     try { if (window !== window.parent && window.parent.document) return; } catch (e) {}
-    var waiting = false, found = false;
+    var waiting = false, found = false, graded = 0, verified = 0;
     docs.forEach(function (doc) {
       try {
         var info = quizInfo(doc);
@@ -616,6 +655,10 @@
         if (!info.questions.length) { quizStates.delete(doc); return; }
         found = true;
         collectAnswersFromPage(info);
+        if (gradedWork(doc)) {
+          graded += info.questions.length;
+          verified += info.answers.filter(Boolean).length;
+        }
         if (isQuizDone(info)) {
           quizStates.delete(doc);
         } else {
@@ -624,7 +667,7 @@
         }
       } catch (e) { dbg('处理题目异常', e); }
     });
-    if (!waiting || !autoAnswerEnabled()) quizStatus('');
+    if (!waiting || !autoAnswerEnabled()) quizStatus(graded ? '批改页 ' + graded + ' 题 · 可确认答案 ' + verified + ' 题' : '');
     if (!waiting && isQuizPaused()) {
       var shell = !found && detectQuizPage();
       if (!shell || isQuizDone(shell)) setQuizPaused(false);
@@ -709,6 +752,7 @@
 
   function isQuizDone(info) {
     var d = info.doc;
+    if (gradedWork(d)) return true;
     if (Array.prototype.some.call(d.querySelectorAll('.submit-success, .test-result, .result-panel, .correct-rate'), visible)) return true;
     var results = info.answers.filter(Boolean);
     if (results.length && results.length === info.questions.length) return true;

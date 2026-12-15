@@ -599,3 +599,35 @@ test('quiz: each choice row is counted once when the selected mark surrounds the
   await check(15, 1);
   assert.deepEqual(await page.locator('li.check_answer_duo').allTextContents(), ['A红','C蓝']);
 });
+
+test('quiz: the outer Chaoxing confirmation can confirm only the pending paper', async t => {
+  const { page, check } = await course(t,
+    `<div id="pop" hidden><div id="popcontent">确认提交？</div><button id="popok" onclick="turns++">确定</button></div>
+    <iframe src="/work"></iframe>`, 'mooc1.chaoxing.com', {
+      '/work': '<div class="TiMu"><input type="radio"></div><button onclick="top.document.querySelector(\'#pop\').hidden=false">提交</button>'
+    });
+  await enableQuiz(page);
+  await check(6, 0);
+  await page.evaluate(() => document.getElementById('popcontent').innerText = '仍有未答题，确认提交？');
+  await check(3, 0);
+  await page.evaluate(() => document.getElementById('popcontent').innerText = '确认提交？');
+  await check(9, 1);
+});
+
+test('quiz: only full marks count on a graded page without a public answer key', async t => {
+  const review = (id, kind, title, answer, score) => `<div class="TiMu">
+    <div class="Zy_TItle">${id} 【${kind}题】${title}（5.0分）</div>
+    <ul class="Zy_ulTop"><li onclick="top.turns+=100">A</li><li>B</li></ul>
+    <div>我的答案：<span>${answer}</span><i>\ue902</i><span>${score}</span> 分</div>AI讲解</div>`;
+  const path = '/mooc-ans/work/selectWorkQuestionYiPiYue';
+  const { page, check } = await course(t, next + '<iframe src="' + path + '"></iframe>', 'mooc1.chaoxing.com', {
+    [path]: '<h1>本次成绩</h1>' + review(1,'单选','单选得分','A','5.0') + review(2,'多选','半分','A','2.5') +
+      review(3,'判断','判断得分','对','5.0') + review(4,'判断','错误','错','0.0') + review(5,'多选','多选得分','AC','5.0')
+  });
+  await enableQuiz(page);
+  await check(12, 1);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname])), {
+    单选得分: { type: 'index', index: 0 }, 判断得分: { type: 'text', value: '对' },
+    多选得分: { type: 'multiple', indexes: [0, 2] }
+  });
+});
