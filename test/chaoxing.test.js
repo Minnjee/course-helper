@@ -567,3 +567,35 @@ test('quiz: panel switches drive fill, confirmation, late feedback and the next 
     颜色: { type: 'index', index: 1 }
   });
 });
+
+test('quiz: Chaoxing rich text frames accept input and report real progress', async t => {
+  const { page, check } = await course(t, `<div class="TiMu"><div class="Zy_TItle">41 【填空题】填词（5.0分）</div>
+    <textarea hidden></textarea><div class="edui-editor-iframeholder"><iframe src="/editor"></iframe></div></div>
+    <div class="TiMu"><div class="Zy_TItle">42 【填空题】第二空</div><iframe src="/locked"></iframe></div>
+    <button onclick="turns++">提交</button>`, 'mooc1.chaoxing.com', {
+      '/editor': '<body contenteditable="true" oninput="this.dataset.saved=this.innerText"><p><br></p></body>',
+      '/locked': '<body>外部内容</body>'
+    });
+  await enableQuiz(page, { 填词: '测试内容' });
+  await check(9, 0);
+  assert.equal(await page.frames()[1].locator('body').getAttribute('data-saved'), '测试内容');
+  assert.match(await page.locator('#dsl-helper-quiz').textContent(), /1\/2.*第 2 题/);
+  await page.frames()[2].evaluate(() => {
+    document.body.textContent = '';
+    document.body.contentEditable = 'true';
+  });
+  await check(9, 1);
+  assert.equal(await page.frames()[2].locator('body').textContent(), '1');
+  assert.match(await page.locator('#dsl-helper-quiz').textContent(), /2\/2.*等待/);
+});
+
+test('quiz: each choice row is counted once when the selected mark surrounds the letter', async t => {
+  const { page, check } = await course(t, `<div class="TiMu"><div class="Zy_TItle">1 【多选题】颜色</div>
+    <ul class="Zy_ulTop"><li onclick="this.classList.toggle('check_answer_duo')"><span class="answerBg">A</span>红</li>
+    <li onclick="this.classList.toggle('check_answer_duo')"><span class="answerBg">B</span>绿</li>
+    <li onclick="this.classList.toggle('check_answer_duo')"><span class="answerBg">C</span>蓝</li></ul></div>
+    <button onclick="turns++">提交</button>`);
+  await enableQuiz(page, { 颜色: 'AC' });
+  await check(15, 1);
+  assert.deepEqual(await page.locator('li.check_answer_duo').allTextContents(), ['A红','C蓝']);
+});

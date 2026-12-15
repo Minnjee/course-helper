@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.5.8
+// @version      0.5.9
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，需配合题库/规则使用）
 // @author       1016149993-a11y
 // @license      MIT
@@ -365,6 +365,7 @@
 
   function questionKey(text) {
     return text.replace(/\s+/g, ' ').trim()
+      .replace(/^\d+\s*(?=【(?:单选|多选|判断|填空|简答)题】)/, '')
       .replace(/^(?:(?:第?\d+[.．、题](?!\d)|[（(]\d+[）)]|[【[(（](?:单项?选择|多项?选择|单选|多选|判断|填空|简答)题?(?:\s*[,，]\s*\d+(?:\.\d+)?\s*分)?[】\])）])\s*)+/, '')
       .replace(/\s*[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]\s*$/, '').trim();
   }
@@ -460,7 +461,30 @@
   var SELECTED = '.checked, .selected, .active, .cur, .on, .check_answer, .check_answer_dx, .check_answer_duo, .dx_check, .duo_check, [aria-checked="true"]';
   function selected(el) {
     if (el.matches(NATIVE)) return el.checked;
-    return el.matches(SELECTED) || !!el.querySelector(SELECTED);
+    var row = el.closest('li, [role="radio"], [role="checkbox"]') || el;
+    return row.matches(SELECTED) || !!row.querySelector(SELECTED);
+  }
+
+  // 学习通的填空框可能是独立文档，宿主页中的 textarea 仅用于同步结果。
+  function answerFields(q) {
+    var fields = Array.prototype.filter.call(q.querySelectorAll(WRITABLE), function (el) {
+      return !el.disabled && !el.readOnly && visible(el);
+    });
+    q.querySelectorAll('iframe').forEach(function (frame) {
+      if (!visible(frame)) return;
+      try {
+        var doc = frame.contentDocument;
+        if (!doc || !doc.body || doc.readyState !== 'complete') return;
+        var field = doc.body.isContentEditable ? doc.body : doc.querySelector('[contenteditable="true"]');
+        if (field && visible(field)) fields.push(field);
+      } catch (e) {}
+    });
+    return fields;
+  }
+
+  function quizStatus(msg) {
+    var el = document.getElementById(PANEL_ID + '-quiz');
+    if (el && el.textContent !== msg) el.textContent = msg;
   }
 
   function applyAnswer(q, answer) {
@@ -484,21 +508,21 @@
       });
       return items.every(function (el, i) { return selected(el) === (ids.indexOf(i) >= 0); });
     }
-    var inputs = Array.prototype.filter.call(q.querySelectorAll(WRITABLE), function (el) {
-      return !el.disabled && !el.readOnly && el.getClientRects().length;
-    });
+    var inputs = answerFields(q);
     if (!inputs.length || (!fallback && (answer.type !== 'text' || inputs.length > 1))) return false;
     return inputs.every(function (el) {
       var prop = el.isContentEditable ? 'textContent' : 'value';
       var value = fallback ? '1' : answer.value;
       if (!value || !value.trim()) return false;
-      if (!el[prop].trim()) {
+      if (!el[prop].replace(/[\u200b\ufeff]/g, '').trim()) {
+        if (el.isContentEditable && el.querySelector('img, video, audio, math')) return false;
         var win = el.ownerDocument.defaultView;
         var setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), prop);
         if (setter && setter.set) setter.set.call(el, value);
         else el[prop] = value;
         el.dispatchEvent(new win.Event('input', { bubbles: true }));
         el.dispatchEvent(new win.Event('change', { bubbles: true }));
+        if (el.isContentEditable) el.dispatchEvent(new win.Event('blur'));
       }
       return fallback ? !!el[prop].trim() : el[prop] === value;
     });
@@ -546,16 +570,23 @@
       if (autoSubmitEnabled()) confirmSubmission(doc, state);
       return;
     }
-    var source = getAnswerSource(), ready = true, keys = [], guesses = 0;
+    var source = getAnswerSource(), pending = [], keys = [], guesses = 0;
     questions.forEach(function (q, index) {
       var text = texts[index];
-      if (info.answers[index]) { ready = false; return; }
+      if (info.answers[index]) { pending.push(index); return; }
       var answer = normalizeAnswer(source.getAnswer({ text: text, platform: info.platform, type: 'unknown', el: q }));
       if (answer.type === 'unknown') guesses++;
-      if (!applyAnswer(q, answer)) ready = false;
+      if (!applyAnswer(q, answer)) pending.push(index);
       keys.push(answer);
     });
-    if (!ready || !autoSubmitEnabled()) {
+    var status = '已填 ' + (questions.length - pending.length) + '/' + questions.length + ' · 未命中 ' + guesses + ' 题';
+    if (pending.length) {
+      var first = questions[pending[0]];
+      var reason = choices(first).length ? '选项未确认' : answerFields(first).length ? '内容未确认' : '未找到输入框';
+      status += ' · 第 ' + (pending[0] + 1) + ' 题' + reason;
+    }
+    quizStatus(status);
+    if (pending.length || !autoSubmitEnabled()) {
       quizStates.delete(doc);
       return;
     }
@@ -566,8 +597,10 @@
       return;
     }
     var submit = actionButton(doc, false, questions);
-    if (!submit || !questions.every(function (q) { return q.isConnected; })) return;
+    if (!submit) { quizStatus(status + ' · 等待提交按钮'); return; }
+    if (!questions.every(function (q) { return q.isConnected; })) return;
     state.sent = Date.now();
+    quizStatus(status + ' · 等待平台返回结果');
     submit.click();
     toast('已点击提交，等待平台返回结果');
   }
@@ -591,6 +624,7 @@
         }
       } catch (e) { dbg('处理题目异常', e); }
     });
+    if (!waiting || !autoAnswerEnabled()) quizStatus('');
     if (!waiting && isQuizPaused()) {
       var shell = !found && detectQuizPage();
       if (!shell || isQuizDone(shell)) setQuizPaused(false);
@@ -1288,6 +1322,7 @@
       '<input type="checkbox" id="' + PANEL_ID + '-autoanswer">自动答题（无答案选首项或填 1）</label>' +
       '<label style="display:flex;align-items:center;gap:6px;margin:0 0 10px;user-select:none;cursor:pointer">' +
       '<input type="checkbox" id="' + PANEL_ID + '-autosubmit">自动提交</label>' +
+      '<div id="' + PANEL_ID + '-quiz" style="font-size:12px;color:#555;margin-bottom:6px"></div>' +
       '<div style="margin:4px 0">章节</div>' +
       '<div id="' + PANEL_ID + '-links" style="max-height:180px;overflow:auto;margin-bottom:10px"></div>' +
       '<div style="margin:4px 0">题库</div>' +
