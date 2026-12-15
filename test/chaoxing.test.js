@@ -333,3 +333,29 @@ test('mixed card does not treat a PDF module with a player class as a missing vi
   await videoState(page.frame({url:/modules\/video/}), 0, true);
   await check(42, 1);
 });
+
+const activeCard = {
+  ...mixedFrames,
+  '/mooc-ans/knowledge/cards': '<main id="pageDiv">' + mixedFrames['/mooc-ans/knowledge/cards'] +
+    '</main><iframe hidden src="/copy"></iframe>',
+  '/copy': '<iframe></iframe><iframe class="ans-insertvideo-online" src="https://other.example/preview"></iframe>'
+};
+
+test('only the active card body matters when a hidden document mirrors an inaccessible player', async t => {
+  const { page, check } = await course(t, next + cardFrame, 'mooc1.chaoxing.com', activeCard);
+  await videoState(page.frame({url:/modules\/video/}), 0, true);
+  await check(15, 0);
+  assert.ok(await page.frame({url:/pan-yz/}).evaluate(() => document.querySelector('#slides').scrollTop > 0));
+  await check(30, 1);
+});
+
+test('an inaccessible video task inside the active card still prevents a turn', async t => {
+  const { page, check } = await course(t, next + cardFrame, 'mooc1.chaoxing.com', {
+    ...activeCard,
+    '/mooc-ans/knowledge/cards': activeCard['/mooc-ans/knowledge/cards'].replace('</main>',
+      '<div class="ans-attach-ct"><iframe class="ans-insertvideo-online" src="https://other.example/preview"></iframe></div></main>')
+  });
+  await videoState(page.frame({url:/modules\/video/}), 0, true);
+  await check(45, 0);
+  assert.match(await page.locator('#dsl-helper-status').textContent(), /等待播放器/);
+});

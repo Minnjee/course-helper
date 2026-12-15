@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.5.6
+// @version      0.5.7
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，需配合题库/规则使用）
 // @author       1016149993-a11y
 // @license      MIT
@@ -969,8 +969,27 @@
     frame.contentWindow.postMessage('dsl-read-slides', new URL(frame.src).origin, [channel.port2]);
   }
 
+  // 章节页还可能嵌入编辑器和隐藏的正文副本。只在确认找到学习通正文后缩小扫描范围。
+  function cardRoots(docs) {
+    var roots = [];
+    docs.forEach(function (doc) {
+      if (!/\/knowledge\/cards\/?$/.test(doc.location.pathname)) return;
+      var body = doc.getElementById('pageDiv'), frame = doc.defaultView.frameElement;
+      if (body && (!frame || frame.offsetWidth)) roots.push(body);
+    });
+    if (!roots.length) return docs;
+    for (var i = 0; i < roots.length; i++) {
+      roots[i].querySelectorAll('iframe').forEach(function (f) {
+        var child = f.contentDocument;
+        if (child && docs.indexOf(child) >= 0 && roots.indexOf(child) < 0) roots.push(child);
+      });
+    }
+    return roots;
+  }
+
   // 返回完成的内容及其身份；遇到待检查的云盘阅读器返回 iframe，其余未完成状态返回 null。
   function completedCard(docs, videos, quiz, readers) {
+    var roots = cardRoots(docs);
     var parts = quiz ? [quiz.doc] : [];
     var i, j;
     for (i = 0; i < videos.length; i++) {
@@ -979,8 +998,9 @@
         (v.error ? ' 加载失败' : ' · ' + fmt(v.currentTime) + ' / ' + fmt(v.duration)));
       parts.push(v, v.currentSrc);
     }
-    for (i = 0; i < docs.length; i++) {
-      var doc = docs[i];
+    for (i = 0; i < roots.length; i++) {
+      var doc = roots[i];
+      var module = doc.nodeType === 9 && doc.location.pathname.match(/\/modules\/(video|pdf|ppt|doc)\//);
       var frames = doc.querySelectorAll('iframe');
       for (j = 0; j < frames.length; j++) {
         var f = frames[j];
@@ -988,6 +1008,9 @@
         var isPlayer = f.matches(CX_VIDEO) && !f.matches('iframe[src*="/modules/pdf/"], iframe[src*="/modules/doc/"], iframe[src*="/modules/ppt/"]');
         var task = f.closest('.ans-attach-ct');
         if (!isDoc && !isPlayer && !task && !f.offsetWidth) continue;
+        // 已加载的播放器中的隐藏辅助框不属于正文任务。
+        if (module && module[1] === 'video' && !task && !isDoc && (!f.offsetWidth || !f.offsetHeight) &&
+            videos.some(function (video) { return video.ownerDocument === doc; })) continue;
         if (videos.length && isDoc && !isPlayer && !isCloudReader(f.src)) revealSlides(f);
         if (isCloudReader(f.src)) {
           if (!f.offsetWidth || !f.offsetHeight) return cxStatus('等待 PPT 阅读器显示');
@@ -998,7 +1021,8 @@
         var child = f.contentDocument;
         if (!child || docs.indexOf(child) < 0 || child.readyState !== 'complete') {
           return cxStatus('等待' + (isDoc ? '课件' : isPlayer ? '播放器' : task ? '任务' : '嵌入页面') +
-            (child ? '加载' : '响应') + ' (' + (i + 1) + '-' + (j + 1) + ')');
+            (child ? '加载' : '响应') + ' (' + (module ? module[1] : doc.nodeType === 9 ? i + 1 : '正文') +
+            '-' + (j + 1) + ' · ' + f.offsetWidth + '×' + f.offsetHeight + ')');
         }
         if (task && (!child.body || !child.body.hasChildNodes())) return cxStatus('等待任务内容加载');
         if (isPlayer && !videos.some(function (video) { return video.ownerDocument === child; })) return cxStatus('等待视频加载');
