@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.5.10
+// @version      0.5.11
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，需配合题库/规则使用）
 // @author       1016149993-a11y
 // @license      MIT
@@ -940,18 +940,35 @@
     return match ? Number(match[1]) : 0;
   }
 
-  var readingTimers = new WeakMap();
-  function readingStepDue(root) {
-    var now = Date.now(), timer = readingTimers.get(root);
-    // 首屏也留出阅读时间。关闭连播或切走后重新计时。
-    if (!timer || now - timer.last > 5000) {
-      timer = { next: now + 6000 };
-      readingTimers.set(root, timer);
-    }
-    timer.last = now;
-    if (now < timer.next) return false;
-    timer.next = now + 6000;
-    return true;
+  // 快速计时器只驱动当前课件，不重复扫描视频、试卷和整个章节。
+  var SLIDE_INTERVAL = 10, SLIDE_LINES = 100;
+  var slideTimer = null, slidePort = null;
+  var pendingPages = new WeakMap();
+
+  function stopSlides() {
+    clearTimeout(slideTimer);
+    slideTimer = null;
+    if (slidePort) slidePort.close();
+    slidePort = null;
+  }
+
+  function nextSlideStep(root, videos, step) {
+    var doc = root.ownerDocument || root;
+    slideTimer = setTimeout(function () {
+      if (!root.isConnected || !doc.defaultView || doc.defaultView.document !== doc ||
+          !autoNextEnabled() || isQuizPaused() ||
+          videos.some(function (v) { return !v.isConnected || !videoFinished(v); })) {
+        stopSlides();
+        return;
+      }
+      step();
+    }, SLIDE_INTERVAL);
+  }
+
+  function slideStepPixels(sc) {
+    var style = sc.ownerDocument.defaultView.getComputedStyle(sc);
+    var line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2 || 19.2;
+    return Math.round(line * SLIDE_LINES);
   }
 
   function slideScroller(root) {
@@ -965,36 +982,48 @@
       (root.nodeType === 9 ? findScroller(root) || root.scrollingElement : root);
   }
 
-  function coursewareDone(root, progress) {
-    var current = root.querySelector('#pageNum, #pageNumber, .current-page, .page-num');
-    var total = root.querySelector('#totalPage, #totalPages, #numPages, .total-page, .page-count');
-    var page = pageNumber(current), count = pageNumber(total);
-    // 仅查看课件自身的滚动区域，不能拿外层课程页的滚动位置作证。
+  // 初次只检查，之后每次最多滚动 100 行或点击一次下一页。
+  function slideProgress(root, step) {
     var sc = slideScroller(root);
     var scrollable = sc && sc.clientHeight && sc.scrollHeight > sc.clientHeight + 2;
     if (scrollable && sc.scrollTop + sc.clientHeight < sc.scrollHeight - 2) {
-      if (readingStepDue(root)) {
-        sc.scrollTop += Math.max(1, Math.floor(sc.clientHeight * 0.85));
-      }
-      if (progress) progress.percent = Math.floor(sc.scrollTop * 100 / (sc.scrollHeight - sc.clientHeight));
-      return false;
+      var before = sc.scrollTop, end = sc.scrollHeight - sc.clientHeight;
+      if (step) sc.scrollTo({ top: Math.min(end, before + slideStepPixels(sc)), behavior: 'instant' });
+      return { more: !step || sc.scrollTop > before, percent: Math.floor(sc.scrollTop * 100 / end) };
     }
+    var current = root.querySelector('#pageNum, #pageNumber, .current-page, .page-num');
+    var total = root.querySelector('#totalPage, #totalPages, #numPages, .total-page, .page-count');
+    var page = pageNumber(current), count = pageNumber(total);
     if (current || total) {
-      if (!page || !count || page > count) return false;
+      if (!page || !count || page > count) return {};
       if (page < count) {
-        var nextPage = root.querySelector('#nextPage, .next-page, [aria-label="下一页"], [title="下一页"]');
-        if (nextPage && nextPage.offsetWidth &&
-            !nextPage.matches(':disabled, .disabled, [aria-disabled="true"], #prevNextFocusNext, .nextChapter, .prev_next') &&
-            readingStepDue(root)) nextPage.click();
-        return false;
+        var next = root.querySelector('#nextPage, .next-page, [aria-label="下一页"], [title="下一页"]');
+        if (!next || !next.offsetWidth || !visible(next) ||
+            next.matches('#prevNextFocusNext, .nextChapter, .prev_next')) return {};
+        if (next.matches(':disabled, .disabled, [aria-disabled="true"]')) return { more: pendingPages.has(root) };
+        // 异步翻页时等待页码更新，避免在同一页连点。
+        var pending = pendingPages.get(root);
+        if (step && (!pending || pending.page !== page || Date.now() - pending.at >= 3000)) {
+          pendingPages.set(root, { page: page, at: Date.now() });
+          next.click();
+        }
+        return { more: true };
       }
-    } else if (!scrollable) return false;
-    readingTimers.delete(root);
-    return true;
+    } else if (!scrollable) return {};
+    pendingPages.delete(root);
+    return { done: true };
   }
 
-  // 学习通 PDF 外壳内的云盘阅读器位于另一子域。只允许课程顶层请求一次检查，
-  // 每轮用独立的消息端口返回本次结果；阅读器不能直接发起切节。
+  function coursewareDone(root, videos) {
+    function check(step) {
+      var progress = slideProgress(root, step);
+      if (progress.more) nextSlideStep(root, videos, function () { check(true); });
+      return progress.done;
+    }
+    return check(false);
+  }
+
+  // 云盘与课程不在同一子域。顶层逐步授权，关闭连播后阅读器不会自行继续。
   function isCloudReader(url) {
     return /^https:\/\/pan[\w-]*\.chaoxing\.com\/screen\//i.test(url);
   }
@@ -1003,25 +1032,43 @@
       if (event.source !== window.top || !/^https:\/\/[\w-]+\.chaoxing\.com$/i.test(event.origin) ||
           event.data !== 'dsl-read-slides' || !event.ports[0]) return;
       var port = event.ports[0];
-      var progress = {};
-      progress.done = document.readyState === 'complete' && coursewareDone(document, progress);
-      port.postMessage(progress);
-      port.close();
+      function report(step) {
+        var progress = document.readyState === 'complete' ? slideProgress(document, step) : {};
+        port.postMessage(progress);
+        if (!progress.more) port.close();
+      }
+      port.onmessage = function (e) { if (e.data === 'step') report(true); };
+      report(false);
     });
     return;
   }
 
-  function readCloudSlides(frame, callback) {
-    var channel = new MessageChannel(), port = channel.port1;
-    var timeout = setTimeout(function () { port.close(); callback(false, 'PPT 阅读器未响应，正在重试'); }, 2000);
+  function readCloudSlides(frame, videos, callback) {
+    var channel = new MessageChannel(), port = channel.port1, src = frame.src;
+    slidePort = port;
+    slideTimer = setTimeout(function () {
+      stopSlides();
+      callback(false, 'PPT 阅读器未响应，正在重试');
+    }, 2000);
+    var first = true;
     port.onmessage = function (event) {
-      clearTimeout(timeout);
-      port.close();
+      if (slidePort !== port) return;
+      clearTimeout(slideTimer);
       var data = event.data || {};
-      callback(data.done === true, Number.isInteger(data.percent) && data.percent >= 0 && data.percent <= 100 ?
-        'PPT 已滚动 ' + data.percent + '%' : '等待 PPT 加载或翻页');
+      if (data.more) {
+        nextSlideStep(frame, videos, function () {
+          if (frame.src === src && frame.offsetWidth && frame.offsetHeight) port.postMessage('step');
+          else stopSlides();
+        });
+      } else stopSlides();
+      // 只有常规轮询可以确认章节完成，快速滚动不会跳过末页稳定性检查。
+      if (first) {
+        first = false;
+        callback(data.done === true, Number.isInteger(data.percent) && data.percent >= 0 && data.percent <= 100 ?
+          'PPT 已滚动 ' + data.percent + '%' : '等待 PPT 加载或翻页');
+      }
     };
-    frame.contentWindow.postMessage('dsl-read-slides', new URL(frame.src).origin, [channel.port2]);
+    frame.contentWindow.postMessage('dsl-read-slides', new URL(src).origin, [channel.port2]);
   }
 
   // 章节页还可能嵌入编辑器和隐藏的正文副本。只在确认找到学习通正文后缩小扫描范围。
@@ -1082,7 +1129,7 @@
         if (task && (!child.body || !child.body.hasChildNodes())) return cxStatus('等待任务内容加载');
         if (isPlayer && !videos.some(function (video) { return video.ownerDocument === child; })) return cxStatus('等待视频加载');
         if (isDoc && !child.querySelector(CX_DOC)) {
-          if (!coursewareDone(child)) return cxStatus('正在检查内嵌 PPT 进度');
+          if (!coursewareDone(child, videos)) return cxStatus('正在检查内嵌 PPT 进度');
           parts.push(child);
         }
       }
@@ -1092,7 +1139,7 @@
         // iframe 在上面按其内部文档判断，嵌套容器只检查最内层。
         if (viewer.tagName === 'IFRAME' || viewer.querySelector('iframe, ' + CX_DOC)) continue;
         if (videos.length) revealSlides(viewer);
-        if (!coursewareDone(viewer)) return cxStatus('正在检查本页 PPT 进度');
+        if (!coursewareDone(viewer, videos)) return cxStatus('正在检查本页 PPT 进度');
         parts.push(viewer);
       }
     }
@@ -1118,7 +1165,7 @@
     var parts = completedCard(docs, vids, q, readers);
     if (parts && parts.tagName === 'IFRAME') {
       var reader = parts, src = reader.src;
-      readCloudSlides(reader, function (done, status) {
+      readCloudSlides(reader, vids, function (done, status) {
         if (!reader.isConnected || reader.src !== src || !autoNextEnabled() || isQuizPaused()) return;
         if (!done) {
           cxStatus(status);
@@ -1420,6 +1467,7 @@
     autoNextChk.checked = autoNextEnabled();
     autoNextChk.addEventListener('change', function () {
       try { localStorage.setItem(NEXT_KEY, autoNextChk.checked ? '1' : '0'); } catch (e) {}
+      if (!autoNextChk.checked) stopSlides();
       toast(autoNextChk.checked ? '已开启自动下一章节' : '已关闭自动下一章节');
     });
 
@@ -1533,9 +1581,10 @@
     syncQuizzes(docs);
     var enabled = autoNextEnabled() && !isQuizPaused();
     if (isChaoxing) {
+      stopSlides();
       if (!enabled) {
         cxReady = null;
-        cxStatus(autoNextEnabled() ? '连播暂停，等待题目完成' : '开启后视频播完再读 PPT，每 6 秒滚动或翻页。');
+        cxStatus(autoNextEnabled() ? '连播暂停，等待题目完成' : '开启后视频播完再读 PPT，每 0.01 秒滚动 100 行或翻一页。');
       }
       else if (window === window.top) chaoxingAdvance(docs, videos);
     } else if (enabled) {

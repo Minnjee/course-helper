@@ -98,13 +98,12 @@ test('all videos and the last slide are required even when another next button e
 test('a scrollable PPT must stay at the bottom after lazy content loads', async t => {
   const { page, check } = await course(t, next +
     '<div class="file-ppt" style="height:200px;overflow:auto"><div style="height:900px"></div></div>');
-  await check(12, 0);
-  const ppt = page.locator('.file-ppt');
-  await ppt.evaluate(el => el.scrollTop = el.scrollHeight);
-  await check(3, 0);
-  await ppt.evaluate(el => el.firstChild.style.height = '1200px');
   await check(9, 0);
-  await ppt.evaluate(el => el.scrollTop = el.scrollHeight);
+  const ppt = page.locator('.file-ppt');
+  assert.equal(await ppt.evaluate(el => el.scrollTop), 700);
+  await ppt.evaluate(el => el.firstChild.style.height = '1200px');
+  await check(6, 0);
+  assert.equal(await ppt.evaluate(el => el.scrollTop), 1000);
   await check(18, 1);
 });
 
@@ -187,8 +186,8 @@ test('the last page of a tall slide must also be scrolled to the bottom', async 
   const { page, check } = await course(t, next +
     '<div class="file-ppt"><span id="pageNum">5</span><span id="totalPage">共5页</span>' +
     '<div id="viewerContainer" style="height:100px;overflow:auto"><div style="height:800px"></div></div></div>');
-  await check(15, 0);
-  await page.locator('#viewerContainer').evaluate(el => el.scrollTop = el.scrollHeight);
+  await check(9, 0);
+  assert.equal(await page.locator('#viewerContainer').evaluate(el => el.scrollTop), 700);
   await check(12, 1);
 });
 
@@ -207,30 +206,57 @@ test('a disabled or invisible next button is not activated', async t => {
   await check(6, 1);
 });
 
-test('auto-next scrolls a local slide deck in overlapping steps and waits at the end', async t => {
+test('PPT scrolls 100 computed lines every 10 ms, clamps at the end and waits to turn', async t => {
   const { page, check } = await course(t, next +
-    '<div class="file-ppt" style="height:200px;overflow:auto"><div style="height:620px"></div></div>');
+    '<div class="file-ppt" style="height:200px;line-height:21px;overflow:auto"><div style="height:4600px"></div></div>');
   const top = () => page.locator('.file-ppt').evaluate(el => el.scrollTop);
   await check(3, 0);
+  await page.clock.runFor(9);
   assert.equal(await top(), 0);
+  await page.clock.runFor(1);
+  assert.equal(await top(), 2100);
+  await page.clock.runFor(10);
+  assert.equal(await top(), 4200);
+  await page.clock.runFor(10);
+  assert.equal(await top(), 4400);
   await check(6, 0);
-  assert.ok(await top() > 0 && await top() < 200);
-  await check(12, 0);
-  assert.equal(await top(), 420);
-  await check(6, 0);
-  await check(12, 1);
+  await check(6, 1);
 });
 
-test('a paginated deck uses its own next-page control and stops at the last slide', async t => {
+test('turning off auto-next interrupts an active 10 ms PPT timer', async t => {
+  const { page, check } = await course(t, next +
+    '<div class="file-ppt" style="height:200px;line-height:16px;overflow:auto"><div style="height:9000px"></div></div>');
+  await check(3, 0);
+  await page.clock.runFor(10);
+  await page.evaluate(() => localStorage.dsl_autonext = '0');
+  await check(6, 0);
+  assert.equal(await page.locator('.file-ppt').evaluate(el => el.scrollTop), 1600);
+});
+
+test('a replay immediately halts a running PPT without waiting for the 3 s course poll', async t => {
+  const { page, check } = await course(t, next + '<video></video>' +
+    '<div class="file-ppt" style="height:100px;line-height:20px;overflow:auto"><div style="height:20000px"></div></div>');
+  await videoState(page, 0, true);
+  await check(3, 0);
+  await page.clock.runFor(10);
+  await videoState(page, 0, false);
+  await check(3, 0);
+  assert.equal(await page.locator('.file-ppt').evaluate(el => el.scrollTop), 2000);
+});
+
+test('a paginated deck uses 10 ms steps and does not double-click a slow page', async t => {
   const { page, check } = await course(t, next +
     '<div class="file-ppt"><input id="pageNum" value="1"><span id="totalPage">3</span>' +
-    '<button aria-label="下一页" onclick="pageNum.value++">下一页</button></div>');
-  await check(9, 0);
-  assert.equal(await page.locator('#pageNum').inputValue(), '2');
-  await check(6, 0);
+    '<button id="nextPage" onclick="this.dataset.calls=Number(this.dataset.calls||0)+1;setTimeout(()=>pageNum.value++,35)">下一页</button></div>');
+  await check(3, 0);
+  await page.clock.runFor(10);
+  assert.equal(await page.locator('#nextPage').getAttribute('data-calls'), '1');
+  await page.clock.runFor(30);
+  assert.equal(await page.locator('#nextPage').getAttribute('data-calls'), '1');
+  await page.clock.runFor(60);
   assert.equal(await page.locator('#pageNum').inputValue(), '3');
-  await check(18, 1);
-  assert.equal(await page.locator('#pageNum').inputValue(), '3');
+  await check(15, 1);
+  assert.equal(await page.locator('#nextPage').getAttribute('data-calls'), '2');
 });
 
 const cardFrame = '<iframe src="/mooc-ans/knowledge/cards"></iframe>';
@@ -244,15 +270,26 @@ test('nested Chaoxing cloud reader scrolls, pauses when disabled, and reports a 
   const { page, check } = await course(t, next + cardFrame, 'mooc1.chaoxing.com', readerFrames);
   const reader = page.frame({ url: /pan-yz/ });
   const top = () => reader.evaluate(() => document.querySelector('#slides').scrollTop);
-  await check(9, 0);
-  const first = await top();
-  assert.ok(first > 0 && first < 100);
+  await reader.evaluate(() => {
+    const slides = document.querySelector('#slides');
+    slides.style.lineHeight = '18px';
+    slides.firstChild.style.height = '20000px';
+  });
+  // The clock is virtual but MessagePort delivery runs on the browser task queue.
+  // Yield between 10 ms ticks so each reply can schedule the following step.
+  async function runUntil(position) {
+    for (let i = 0; i < 60 && await top() < position; i++) await page.clock.runFor(10);
+    assert.equal(await top(), position);
+  }
+  await check(3, 0);
+  await runUntil(1800);
   await page.evaluate(() => localStorage.setItem('dsl_autonext', '0'));
   await check(18, 0);
-  assert.equal(await top(), first);
+  assert.equal(await top(), 1800);
   await page.evaluate(() => localStorage.setItem('dsl_autonext', '1'));
-  await check(18, 0);
-  assert.equal(await top(), 205);
+  await check(3, 0);
+  await runUntil(19900);
+  await check(6, 0);
   await check(15, 1);
   assert.equal(await page.evaluate(() => window.scrollY), 0);
 });
@@ -290,11 +327,8 @@ test('mixed card waits through the final second, reveals the deck, reads the sli
   assert.equal(await position(), 0);
   assert.equal(await card.evaluate(() => window.scrollY), 0);
   await videoState(video, 0, true);
-  await check(12, 0);
+  await check(6, 0);
   assert.ok(await card.evaluate(() => window.scrollY > 0));
-  assert.ok(await position() > 0 && await position() < 200);
-  assert.match(await page.locator('#dsl-helper-status').textContent(), /PPT/);
-  await check(12, 0);
   assert.equal(await position(), 200);
   await check(18, 1);
 });
@@ -317,7 +351,7 @@ test('mixed card handles Video.js replay at the exact end even if native ended h
     window.restarted = false;
     Object.defineProperty(v, 'currentTime', { value: 100 });
   });
-  await check(12, 0);
+  await check(6, 0);
   assert.equal(await video.evaluate(() => window.restarted), false);
   assert.ok(await top() > 0);
   await check(30, 1);
@@ -344,7 +378,7 @@ const activeCard = {
 test('only the active card body matters when a hidden document mirrors an inaccessible player', async t => {
   const { page, check } = await course(t, next + cardFrame, 'mooc1.chaoxing.com', activeCard);
   await videoState(page.frame({url:/modules\/video/}), 0, true);
-  await check(15, 0);
+  await check(6, 0);
   assert.ok(await page.frame({url:/pan-yz/}).evaluate(() => document.querySelector('#slides').scrollTop > 0));
   await check(30, 1);
 });
