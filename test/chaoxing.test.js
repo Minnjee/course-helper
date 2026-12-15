@@ -267,3 +267,69 @@ test('an unloaded cloud reader cannot be replaced by scrolling the PDF shell', a
   await check(30, 0);
   assert.equal(await page.frame({ url: /modules\/pdf/ }).evaluate(() => window.scrollY), 0);
 });
+
+const mixedFrames = {
+  ...readerFrames,
+  '/mooc-ans/knowledge/cards': '<div class="ans-attach-ct ans-job-finished">' +
+    '<iframe src="/ananas/modules/video/index.html"></iframe></div>' +
+    readerFrames['/mooc-ans/knowledge/cards'],
+  '/ananas/modules/video/index.html': '<div id="video" class="video-js vjs-ended">' +
+    '<video id="video_html5_api"></video><button title="重播"></button></div>',
+  '/screen/v2/file_sample': '<ul id="slides" style="height:100px;overflow:auto;margin:0">' +
+    [1,2,3].map(i => '<li style="height:100px" id="anchor' + i + '"></li>').join('') + '</ul>'
+};
+
+test('mixed card waits through the final second, reveals the deck, reads the slide list and turns once', async t => {
+  const { page, check } = await course(t, next + cardFrame, 'mooc1.chaoxing.com', mixedFrames);
+  const video = page.frame({ url: /modules\/video/ });
+  const card = page.frame({ url: /knowledge\/cards/ });
+  const reader = page.frame({ url: /pan-yz/ });
+  const position = () => reader.evaluate(() => document.querySelector('#slides').scrollTop);
+  await videoState(video, 0, false);
+  await check(15, 0);
+  assert.equal(await position(), 0);
+  assert.equal(await card.evaluate(() => window.scrollY), 0);
+  await videoState(video, 0, true);
+  await check(12, 0);
+  assert.ok(await card.evaluate(() => window.scrollY > 0));
+  assert.ok(await position() > 0 && await position() < 200);
+  assert.match(await page.locator('#dsl-helper-status').textContent(), /PPT/);
+  await check(12, 0);
+  assert.equal(await position(), 200);
+  await check(18, 1);
+});
+
+test('mixed card handles Video.js replay at the exact end even if native ended has reset', async t => {
+  const { page, check } = await course(t, next + cardFrame, 'mooc1.chaoxing.com', {
+    ...mixedFrames, '/screen/v2/file_sample': readerFrames['/screen/v2/file_sample']
+  });
+  const video = page.frame({ url: /modules\/video/ });
+  await videoState(video, 0, true);
+  await video.locator('video').evaluate(v => {
+    v.play = () => { window.restarted = true; };
+    Object.defineProperty(v, 'ended', { value: false });
+    Object.defineProperty(v, 'currentTime', { value: 99, configurable: true });
+  });
+  await check(12, 0);
+  const top = () => page.frame({ url: /pan-yz/ }).evaluate(() => document.querySelector('#slides').scrollTop);
+  assert.equal(await top(), 0);
+  await video.locator('video').evaluate(v => {
+    window.restarted = false;
+    Object.defineProperty(v, 'currentTime', { value: 100 });
+  });
+  await check(12, 0);
+  assert.equal(await video.evaluate(() => window.restarted), false);
+  assert.ok(await top() > 0);
+  await check(30, 1);
+});
+
+test('mixed card does not treat a PDF module with a player class as a missing video', async t => {
+  const { page, check } = await course(t, next + cardFrame, 'mooc1.chaoxing.com', {
+    ...mixedFrames,
+    '/mooc-ans/knowledge/cards': mixedFrames['/mooc-ans/knowledge/cards'].replace(
+      'src="/ananas/modules/pdf/', 'class="ans-insertvideo-online" src="/ananas/modules/pdf/'),
+    '/screen/v2/file_sample': readerFrames['/screen/v2/file_sample']
+  });
+  await videoState(page.frame({url:/modules\/video/}), 0, true);
+  await check(42, 1);
+});
