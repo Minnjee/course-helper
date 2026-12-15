@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.5.11
+// @version      0.5.12
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，需配合题库/规则使用）
 // @author       1016149993-a11y
 // @license      MIT
@@ -546,6 +546,11 @@
   }
 
   var DIALOG = '#confirmSubWin, .submit-confirm, [role="dialog"], .modal, .layui-layer, .popDiv';
+  function buttonLabel(el) {
+    var text = el.tagName === 'INPUT' ? el.value : el.innerText || el.textContent;
+    return (text.trim() || el.getAttribute('aria-label') || '').replace(/[\s\u200b\ufeff]/g, '');
+  }
+
   function actionButton(root, confirm, questions) {
     var form = questions && questions.length && questions[0].closest('form');
     var buttons = root.querySelectorAll('button, a, input[type="submit"], input[type="button"], [role="button"], .btn-submit, .submit-btn, .btn_submit, .preview_submit, .Btn_blue_1, .Btn_blue_2, .Btn_cx, #popok, [onclick]');
@@ -553,7 +558,7 @@
       var el = buttons[i];
       if (el.matches(':disabled, .disabled, [aria-disabled="true"]') || !visible(el)) continue;
       if (!confirm && (el.closest(DIALOG) || (el.closest('form') && el.closest('form') !== form))) continue;
-      var label = ((el.tagName === 'INPUT' ? el.value : el.textContent.trim()) || el.getAttribute('aria-label') || '').replace(/\s+/g, '');
+      var label = buttonLabel(el);
       if (confirm ? /^(确定|确认|提交|确定提交|确认提交|交卷|OK)$/i.test(label) :
         /^(提交(答案|作业|试卷|测验|答卷|测试)?|交卷|Submit)$/i.test(label)) return el;
     }
@@ -563,35 +568,53 @@
   function submissionPrompt(doc) {
     if (!isChaoxing) return null;
     while (doc) {
-      var prompt = doc.getElementById('popcontent');
-      if (prompt && visible(prompt)) return prompt;
-      var frame = doc.defaultView.frameElement;
+      var prompt = Array.prototype.find.call(doc.querySelectorAll('#popcontent'), visible);
+      if (prompt) return prompt;
+      var frame = doc.defaultView && doc.defaultView.frameElement;
       doc = frame && frame.ownerDocument;
     }
     return null;
   }
 
-  function confirmSubmission(doc, state) {
-    if (state.confirmed || Date.now() - state.sent > 15000) return;
-    // 学习通把确认框放在试卷外层。只响应本次提交后出现的精确提示。
-    var prompt = submissionPrompt(doc);
-    if (prompt) {
-      var button = prompt.ownerDocument.getElementById('popok');
-      if (!button || !visible(button) || !/^确认提交[?？]$/.test(prompt.innerText.trim()) ||
-          button.innerText.trim() !== '确定' || button.matches(':disabled, .disabled, [aria-disabled="true"]')) return;
-      state.confirmed = true;
+  // 仅跟踪脚本刚点击的这份试卷。弹窗可由三层之外的学习页异步创建。
+  function waitForConfirmation(doc, state, status) {
+    function check() {
+      if (quizStates.get(doc) !== state || !doc.defaultView || !state.first.isConnected ||
+          !autoSubmitEnabled() || !autoAnswerEnabled() || gradedWork(doc)) return;
+      if (Date.now() - state.sent > 15000) {
+        quizStatus(status + ' · 等待超时，请检查提交结果');
+        return;
+      }
+      var prompt = submissionPrompt(doc);
+      var button;
+      if (prompt) {
+        if (!/^(?:是否)?确认提交[?？]$/.test(buttonLabel(prompt))) {
+          quizStatus(status + ' · 请手动检查提交提示');
+        } else {
+          var buttons = Array.prototype.filter.call(prompt.ownerDocument.querySelectorAll('#popok'), visible);
+          if (buttons.length === 1 && /^(确定|确认)$/.test(buttonLabel(buttons[0])) &&
+              !buttons[0].matches(':disabled, .disabled, [aria-disabled="true"]')) button = buttons[0];
+          else quizStatus(status + ' · 等待可用的确认按钮');
+        }
+      } else button = localConfirmation(doc);
+      if (!button) { setTimeout(check, 500); return; }
+      var info = quizInfo(doc);
+      if (!info || info.questions[0] !== state.first ||
+          JSON.stringify(info.questions.map(getQuestionText)) !== state.paper) return;
+      quizStatus(status + ' · 已确认提交，等待批改');
       button.click();
-      return;
     }
+    setTimeout(check, 500);
+  }
+
+  function localConfirmation(doc) {
     var dialogs = doc.querySelectorAll(DIALOG);
     for (var i = 0; i < dialogs.length; i++) {
       var dlg = dialogs[i];
-      if (!/提交|交卷/.test(dlg.textContent) || /未(答|作答|完成)|漏答/.test(dlg.textContent)) continue;
+      if (!visible(dlg) || !/提交|交卷/.test(dlg.innerText) ||
+          /未(答|作答|完成)|漏答|不可|无法|不能|不允许/.test(dlg.innerText)) continue;
       var ok = actionButton(dlg, true);
-      if (!ok) continue;
-      state.confirmed = true;
-      ok.click();
-      return;
+      if (ok) return ok;
     }
   }
 
@@ -604,10 +627,7 @@
       return;
     }
     var texts = questions.map(getQuestionText), paper = JSON.stringify(texts);
-    if (state && state.sent && state.paper === paper) {
-      if (autoSubmitEnabled()) confirmSubmission(doc, state);
-      return;
-    }
+    if (state && state.sent && state.paper === paper) return;
     var source = getAnswerSource(), pending = [], keys = [], guesses = 0;
     questions.forEach(function (q, index) {
       var text = texts[index];
@@ -637,10 +657,11 @@
     var submit = actionButton(doc, false, questions);
     if (!submit) { quizStatus(status + ' · 等待提交按钮'); return; }
     if (!questions.every(function (q) { return q.isConnected; })) return;
-    if (submissionPrompt(doc)) return;
+    if (submissionPrompt(doc) || localConfirmation(doc)) return;
     state.sent = Date.now();
     quizStatus(status + ' · 等待平台返回结果');
     submit.click();
+    waitForConfirmation(doc, state, status);
     toast('已点击提交，等待平台返回结果');
   }
 

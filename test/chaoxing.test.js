@@ -665,3 +665,49 @@ test('quiz: only full marks count on a graded page without a public answer key',
     多选得分: { type: 'multiple', indexes: [0, 2] }
   });
 });
+
+async function nestedQuizPrompt(t, button, text = '确认提交？') {
+  const result = await course(t, `<div hidden><div id="popcontent">旧对话框</div>
+    <button id="popok" onclick="turns+=100">确定</button></div>
+    <div id="popup" hidden><div id="popcontent">${text}</div>${button}
+    <button id="popno" onclick="turns+=10">取消</button></div><iframe src="/cards"></iframe>`,
+  'mooc1.chaoxing.com', {
+    '/cards': '<iframe src="/module"></iframe>',
+    '/module': '<iframe src="/work"></iframe>',
+    '/work': `<div class="TiMu"><span class="title">判断</span><input type="radio"></div>
+      <button onclick="setTimeout(() => top.document.querySelector('#popup').hidden=false, 400)">提交</button>`
+  });
+  await enableQuiz(result.page);
+  return result;
+}
+
+test('quiz: confirm a delayed top-level prompt over three frames using a spaced input label', async t => {
+  const { check } = await nestedQuizPrompt(t, '<input id="popok" type="button" value="确 定" onclick="turns++">');
+  await check(8, 1);
+  await check(18, 1);
+});
+
+test('quiz: normalize white space in the visible prompt and confirmation link', async t => {
+  const { check } = await nestedQuizPrompt(t, '<a role="button" id="popok" onclick="turns++">确&nbsp;定</a>', '确认 提交 ？');
+  await check(12, 1);
+});
+
+test('quiz: do not confirm after opt-out or a different prompt', async t => {
+  const { page, check } = await nestedQuizPrompt(t, '<button id="popok" onclick="turns++">确定</button>', '提交后不可修改，确认提交？');
+  await check(12, 0);
+  await page.evaluate(() => {
+    localStorage.dsl_autosubmit = '0';
+    document.querySelector('#popup #popcontent').textContent = '确认提交？';
+  });
+  await check(6, 0);
+});
+
+test('quiz: a removed work frame cannot confirm the parent prompt', async t => {
+  const { page, check } = await nestedQuizPrompt(t, '<button id="popok" onclick="turns++">确定</button>');
+  await check(6, 0);
+  await page.evaluate(() => {
+    document.querySelector('iframe').remove();
+    document.querySelector('#popup').hidden = false;
+  });
+  await check(12, 0);
+});
