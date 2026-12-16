@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.7.2
+// @version      0.7.3
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，可选豆包补答）
 // @author       1016149993-a11y
 // @license      MIT
@@ -769,8 +769,13 @@
 
   function extractCorrectAnswer(q) {
     var raw = '', own = '', title = q.querySelector(STEM);
+    // 批改页按可见标签优先，不依赖选项、分数和反馈框的 CSS 类名。
+    if (gradedWork(q.ownerDocument)) {
+      var feedbackRows = q.innerText.split(/(?:我的|学生|你的)\s*答案\s*[：:]/);
+      if (feedbackRows.length === 2) raw = publishedValue(feedbackRows[1], false);
+    }
     var blocks = q.querySelectorAll(CORRECT + ',' + REVIEW);
-    for (var i = 0; i < blocks.length; i++) {
+    for (var i = 0; !raw && i < blocks.length; i++) {
       var block = blocks[i];
       if (!visible(block) || block.closest(STEM + ',' + WRITABLE + ',' + CHOICES)) continue;
       var text = block.innerText;
@@ -790,7 +795,11 @@
     if (!raw) raw = own;
     if (!raw) return fullCreditChoice(q);
     var kind = title ? title.textContent : '';
-    if (/填空|简答/.test(kind)) return { type: 'text', value: raw };
+    if (/填空|简答/.test(kind)) {
+      if (/第\s*(?:二|2)\s*空\s*[：:]/.test(raw)) return null;
+      raw = raw.replace(/^第\s*(?:一|1)\s*空\s*[：:]\s*/, '').trim();
+      return raw ? { type: 'text', value: raw } : null;
+    }
     var value = raw.replace(/[Ａ-Ｈａ-ｈ]/g, function (c) {
       return String.fromCharCode(c.charCodeAt(0) - 65248);
     }).replace(/\s*[（(]?\s*\d+(?:\.\d+)?\s*分\s*[）)]?\s*$/, '').trim();
@@ -804,6 +813,38 @@
     if (/^[对错]$/.test(normalized)) return { type: 'text', value: normalized };
     if (/单选|多选|单项选择|多项选择|判断/.test(kind)) return null;
     return { type: 'text', value: value };
+  }
+
+  // 按本地保存后的结果统计，避免把识别成功当成写入成功。
+  function reviewDetails(reviews) {
+    var box = document.getElementById(PANEL_ID + '-review');
+    if (!reviews.length) {
+      if (box) box.hidden = true;
+      return '';
+    }
+    var bank = loadLocalBank(), lines = [], count = 0;
+    reviews.forEach(function (info) {
+      info.questions.forEach(function (q, i) {
+        var title = q.querySelector(STEM);
+        var number = title && title.innerText.trim().match(/^第?\s*(\d+)(?=[\s.、．题【])/);
+        var key = getQuestionText(q), answer = info.answers[i];
+        var stored = Object.prototype.hasOwnProperty.call(bank, key) && bank[key];
+        var value = !answer ? '未识别公布答案' : !key ? '未识别题干' : '未写入或不一致';
+        if (answer && stored && JSON.stringify(answer) === JSON.stringify(stored)) {
+          count++;
+          if (stored.type === 'text') value = stored.value;
+          else value = (stored.type === 'multiple' ? stored.indexes : [stored.index])
+            .map(function (n) { return String.fromCharCode(65 + n); }).join('');
+        }
+        lines.push('第 ' + (number ? number[1] : i + 1) + ' 题 · ' + value);
+      });
+    });
+    if (box) {
+      box.hidden = false;
+      var body = box.querySelector('div'), text = lines.join('\n');
+      if (body.textContent !== text) body.textContent = text;
+    }
+    return '批改页 ' + lines.length + ' 题 · 已核对入库 ' + count + ' 题';
   }
 
   function collectAnswersFromPage(info) {
@@ -1101,17 +1142,14 @@
     arkSessions.forEach(function (_, doc) {
       if (!autoAnswerEnabled() || docs.indexOf(doc) < 0) stopArk(doc);
     });
-    var waiting = false, found = false, graded = 0, verified = 0;
+    var waiting = false, found = false, reviews = [];
     docs.forEach(function (doc) {
       try {
         var info = quizInfo(doc);
         if (!info || !info.questions.length) { stopArk(doc); quizStates.delete(doc); return; }
         found = true;
         collectAnswersFromPage(info);
-        if (gradedWork(doc)) {
-          graded += info.questions.length;
-          verified += info.answers.filter(Boolean).length;
-        }
+        if (gradedWork(doc)) reviews.push(info);
         if (isQuizDone(info)) {
           stopArk(doc);
           quizStates.delete(doc);
@@ -1121,7 +1159,8 @@
         }
       } catch (e) { dbg('处理题目异常', e); }
     });
-    if (!waiting || !autoAnswerEnabled()) quizStatus(graded ? '批改页 ' + graded + ' 题 · 可确认答案 ' + verified + ' 题' : '');
+    var reviewStatus = reviewDetails(reviews);
+    if (!waiting || !autoAnswerEnabled()) quizStatus(reviewStatus);
     if (!waiting && isQuizPaused()) {
       var shell = !found && detectQuizPage();
       if (!shell || isQuizDone(shell)) setQuizPaused(false);
@@ -1942,6 +1981,9 @@
       '<label style="display:flex;align-items:center;gap:6px;margin:0 0 10px;user-select:none;cursor:pointer">' +
       '<input type="checkbox" id="' + PANEL_ID + '-autosubmit">自动提交</label>' +
       '<div id="' + PANEL_ID + '-quiz" style="font-size:12px;color:#555;margin-bottom:6px"></div>' +
+      '<details hidden id="' + PANEL_ID + '-review" style="font-size:12px;margin-bottom:8px">' +
+      '<summary style="cursor:pointer;color:#155eb5">查看入库明细</summary>' +
+      '<div style="max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.8"></div></details>' +
       '<div style="margin:4px 0">章节</div>' +
       '<div id="' + PANEL_ID + '-links" style="max-height:180px;overflow:auto;margin-bottom:10px"></div>' +
       '<div style="margin:4px 0">题库</div>' +

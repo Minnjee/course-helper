@@ -1168,3 +1168,42 @@ test('correction: ignore hidden stem metadata and reuse published option instead
   assert.equal(await page.locator('[name=color]').last().isChecked(),true);
   assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage['dsl_doubao_bank_'+location.hostname])),{});
 });
+
+test('review bank: three feedback rows persist ABD over ABCD and show actual saved values', async t => {
+  const path = '/mooc-ans/work/selectWorkQuestionYiPiYue';
+  const {page,check} = await course(t,'<iframe src="'+path+'"></iframe>', 'mooc1.chaoxing.com', {
+    [path]: '<div class="TiMu"><div class="Zy_TItle">21 【多选题】选择三项</div>' +
+      '<ul class="Zy_ulTop"><li>A、甲</li><li>B、乙</li><li>C、丙</li><li>D、丁</li></ul>' +
+      '<div><div><b>我的答案：</b>ABCD</div><div><b>正确答案：</b>ABD</div><div>答案解析：参见第29页</div></div></div>' +
+      '<div class="TiMu"><div class="Zy_TItle">41 【填空题】填写行业</div>' +
+      '<div>我的答案：<p>第一空：</p></div><div>正确答案：<p>第一空： 未来产业</p></div><div>答案解析：第33页</div></div>' +
+      '<div class="TiMu"><div class="Zy_TItle">51 【判断题】判断题示例</div><div>我的答案：错</div>' +
+      '<div>正确答案：对</div><div>答案解析：第31页</div></div>'
+  });
+  await page.evaluate(()=>{localStorage.dsl_autonext='0';});
+  await check(6,0);
+  const saved=await page.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname]));
+  assert.deepEqual(saved['选择三项'],{type:'multiple',indexes:[0,1,3]});
+  assert.deepEqual(saved['填写行业'],{type:'text',value:'未来产业'});
+  assert.deepEqual(saved['判断题示例'],{type:'text',value:'对'});
+  const details=page.locator('#dsl-helper-review');
+  assert.match(await details.textContent(),/第 21 题 · ABD/);
+  assert.match(await details.textContent(),/第 41 题 · 未来产业/);
+  assert.doesNotMatch(await details.textContent(),/ABCD|参见/);
+  await page.evaluate(()=>localStorage.removeItem('dsl_qbank_'+location.hostname));
+  await check(6,0);
+  assert.doesNotMatch(await details.textContent(),/ABD/);
+});
+
+test('review bank: nested feedback rows override a misleading answer class without treating commentary as an answer', async t => {
+  const path = '/mooc-ans/work/selectWorkQuestionYiPiYue';
+  const {page,check}=await course(t,'<iframe src="'+path+'"></iframe>','mooc1.chaoxing.com',{
+    [path]:'<div class="TiMu"><div class="title">【多选题】嵌套排版</div><div class="answer-item">' +
+      '<p>我的答案：<span class="right_answer">ABCD</span></p><p>正确答案：<span>ABD</span></p><p>答案解析：详细说明</p></div></div>' +
+      '<div class="TiMu"><div class="title">【单选题】不公布</div><div>我的答案：C</div><div>答案解析：正确答案：D</div></div>'
+  });
+  await page.evaluate(()=>{localStorage.dsl_autonext='0';});
+  await check(6,0);
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname]||'{}')),
+    {'嵌套排版':{type:'multiple',indexes:[0,1,3]}});
+});
