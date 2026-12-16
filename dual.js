@@ -1,0 +1,72 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const {createStore} = require('./shared-bank');
+const stores = new Map();
+const { chromium } = require('playwright-core');
+
+const home = 'https://i.chaoxing.com/';
+const profileRoot = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), '.local', 'share'),
+  'CourseHelper', 'Edge');
+const script = fs.readFileSync(path.join(__dirname, 'course-helper.user.js'), 'utf8');
+
+// A and B never share a user-data directory, including across restarts.
+async function openSlot(slot, {root = profileRoot, headless = false} = {}) {
+  if (!['A', 'B'].includes(slot)) throw new Error('无效的账号窗口');
+  const context = await chromium.launchPersistentContext(path.join(root, slot), {
+    channel: 'msedge', headless, chromiumSandbox:true, viewport:null,
+    args: headless ? [] : ['--window-size=860,800', '--window-position=' + (slot === 'A' ? '0,0' : '460,55')]
+  });
+  try {
+    if (!stores.has(root)) stores.set(root, createStore(root));
+    await context.exposeBinding('__courseHelperExchange', stores.get(root));
+    // Register before opening the portal. The listener also runs on new tabs and course frames.
+    await context.addInitScript({content: `(() => {
+      if (location.protocol !== 'https:' || !/(^|\\.)chaoxing\\.com$/i.test(location.hostname)) return;
+      const courseHelperSlot = "${slot}";
+      document.addEventListener('DOMContentLoaded', () => {
+        if (window === window.top) {
+          const badge = document.createElement('div');
+          badge.id = 'dsl-profile';
+          badge.textContent = '账号 ' + courseHelperSlot;
+          badge.style.cssText = 'position:fixed;top:8px;right:14px;z-index:2147483647;color:white;' +
+            'border-radius:16px;padding:4px 12px;font:600 14px/22px sans-serif;pointer-events:none;background:' +
+            (courseHelperSlot === 'A' ? '#165aba' : '#007557');
+          document.documentElement.appendChild(badge);
+        }
+        if (/^(passport|sso|auth|login)/i.test(location.hostname) || /\\/(login|passport)(?:\\/|$)/i.test(location.pathname)) return;
+        ${script}
+      }, {once:true});
+    })();`});
+    return context;
+  } catch (err) {
+    await context.close();
+    throw err;
+  }
+}
+
+async function start(slot) {
+  let context;
+  try {
+    context = await openSlot(slot);
+    const page = context.pages()[0] || await context.newPage();
+    await page.goto(home, {waitUntil:'commit',timeout:30000});
+    console.log('账号 ' + slot + ' 已打开，请在该窗口登录并选择课程。');
+  } catch (err) {
+    if (context && context.pages().length) {
+      console.error('账号 ' + slot + ' 未能打开学习通，请检查网络，在对应窗口访问 ' + home);
+    } else {
+      console.error('账号 ' + slot + ' 启动失败，请确认已安装 Edge，并关闭该账号上次启动的窗口。');
+    }
+    process.exitCode = 1;
+  }
+}
+
+if (require.main === module) {
+  console.log('双账号连播 · 请保持此窗口开启。关闭各自的 Edge 窗口即可结束对应会话。');
+  Promise.all(['A','B'].map(start));
+}
+
+module.exports = { openSlot };

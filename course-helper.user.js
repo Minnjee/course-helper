@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.7.3
+// @version      0.8.0
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，可选豆包补答）
 // @author       1016149993-a11y
 // @license      MIT
@@ -48,6 +48,8 @@
   } catch (e) {}
 
   var pageWindow = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
+  // 仅本地双开启动器在外层作用域提供此标记。普通油猴安装保持原有设置。
+  var dual = typeof courseHelperSlot !== 'undefined' && (courseHelperSlot === 'A' || courseHelperSlot === 'B');
   var PANEL_ID = 'dsl-helper';
   var SPEED_KEY = 'dsl_speed';
   var POS_KEY = 'dsl_pos_';
@@ -223,14 +225,19 @@
 
   // ---------- 自动下一章节（默认关闭，面板手动开启） ----------
   function autoNextEnabled() {
-    try { return localStorage.getItem(NEXT_KEY) === '1'; } catch (e) { return false; }
+    try {
+      var value = localStorage.getItem(NEXT_KEY);
+      return value === '1' || (value === null && dual);
+    } catch (e) { return false; }
   }
 
   // ---------- 自动答题（默认关闭，面板手动开启） ----------
   function autoAnswerEnabled() {
+    if (dual) return false;
     try { return localStorage.getItem(ANSWER_KEY) === '1'; } catch (e) { return false; }
   }
   function autoSubmitEnabled() {
+    if (dual) return false;
     try { return localStorage.getItem(SUBMIT_KEY) === '1'; } catch (e) { return false; }
   }
 
@@ -285,6 +292,7 @@
   var fallbackInputs = new WeakSet();
 
   function arkEnabled() {
+    if (dual) return false;
     try { return typeof GM_getValue === 'function' && GM_getValue(ARK_ENABLED, false) === true; }
     catch (e) { return null; }
   }
@@ -589,6 +597,37 @@
 
   function localBankKey() { return BANK_KEY + location.hostname; }
 
+  // 独立启动器只同步平台确认过的题目。共享文件不可用时仍保留本窗口的记录。
+  var shared = dual && window === window.top && /^(?:mooc\d+(?:-ans)?|i)\.chaoxing\.com$/.test(location.hostname)
+    && typeof window.__courseHelperExchange === 'function';
+  var sharedRevision = -1, sharing = false, shareError = false, pendingReviews = new Map();
+
+  function exchangeReviews() {
+    if (!shared || sharing) return;
+    sharing = true;
+    var rows = Array.from(pendingReviews.entries()).slice(0, 500);
+    window.__courseHelperExchange(sharedRevision, rows).then(function (result) {
+      if (!result) throw new Error('共享题库不可用');
+      if (result.bank) {
+        var bank = loadLocalBank();
+        Object.keys(result.bank).forEach(function (key) {
+          if (!pendingReviews.has(key)) bank[key] = result.bank[key];
+        });
+        if (!saveLocalBank(bank)) throw new Error('本地题库不可写');
+      }
+      rows.forEach(function (row) {
+        if (pendingReviews.get(row[0]) === row[1]) pendingReviews.delete(row[0]);
+      });
+      sharedRevision = result.revision;
+      shareError = false;
+    }).catch(function () {
+      shareError = true;
+    }).then(function () {
+      sharing = false;
+      refreshBankInfo();
+    });
+  }
+
   function loadLocalBank() {
     try {
       var p = localStorage.getItem(localBankKey());
@@ -610,7 +649,8 @@
     if (!el) return;
     var count = Object.keys(loadAiBank()).length;
     el.textContent = '本地积累 ' + Object.keys(loadLocalBank()).length + ' 道题' +
-      (count ? ' · 豆包未验证 ' + count + ' 道题' : '');
+      (count ? ' · 豆包未验证 ' + count + ' 道题' : '') +
+      (shared ? (shareError ? ' · 同步失败' : sharedRevision < 0 || pendingReviews.size ? ' · 正在同步' : ' · 双账号已同步') : '');
   }
 
   function mergeQuestionBank() {
@@ -815,6 +855,12 @@
     return { type: 'text', value: value };
   }
 
+  function answerLabel(answer) {
+    if (answer.type === 'text') return answer.value;
+    return (answer.type === 'multiple' ? answer.indexes : [answer.index])
+      .map(function (n) { return String.fromCharCode(65 + n); }).join('');
+  }
+
   // 按本地保存后的结果统计，避免把识别成功当成写入成功。
   function reviewDetails(reviews) {
     var box = document.getElementById(PANEL_ID + '-review');
@@ -832,9 +878,7 @@
         var value = !answer ? '未识别公布答案' : !key ? '未识别题干' : '未写入或不一致';
         if (answer && stored && JSON.stringify(answer) === JSON.stringify(stored)) {
           count++;
-          if (stored.type === 'text') value = stored.value;
-          else value = (stored.type === 'multiple' ? stored.indexes : [stored.index])
-            .map(function (n) { return String.fromCharCode(65 + n); }).join('');
+          value = answerLabel(stored);
         }
         lines.push('第 ' + (number ? number[1] : i + 1) + ' 题 · ' + value);
       });
@@ -858,10 +902,13 @@
       if (savedReviews.get(q) === key) return;
       if (!bank) bank = loadLocalBank();
       bank[text] = answer;
-      updates.push({ el: q, key: key });
+      updates.push({ el: q, key: key, text: text });
     });
     if (!updates.length || !saveLocalBank(bank)) return;
-    updates.forEach(function (u) { savedReviews.set(u.el, u.key); });
+    updates.forEach(function (u) {
+      savedReviews.set(u.el, u.key);
+      if (shared) pendingReviews.set(u.text, bank[u.text]);
+    });
     var aiBank = loadAiBank(), changed = false;
     Object.keys(aiBank).forEach(function (id) {
       var entry = aiBank[id];
@@ -2041,7 +2088,42 @@
       toast(autoNextChk.checked ? '已开启自动下一章节' : '已关闭自动下一章节');
     });
 
-    setupArkPanel(panel);
+    if (dual) {
+      panel.querySelector('b').textContent = '⚡ 账号 ' + courseHelperSlot + ' · 连播';
+      ['autoanswer', 'autosubmit', 'doubao', 'arkconfig', 'arkretry'].forEach(function (name) {
+        var control = panel.querySelector('#' + PANEL_ID + '-' + name);
+        control.disabled = true;
+        control.parentElement.style.display = 'none';
+      });
+      panel.querySelector('#' + PANEL_ID + '-arkhint').textContent = '双开模式遇到测验暂停，请自行作答。';
+      if (shared) {
+        var sync = panel.querySelector('#' + PANEL_ID + '-clearbank');
+        var search = document.createElement('input'), results = document.createElement('div');
+        search.type = 'search';
+        search.placeholder = '搜索共享题库';
+        search.style.cssText = 'box-sizing:border-box;width:100%;padding:5px;margin:4px 0';
+        results.style.cssText = 'max-height:150px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px';
+        var bankInfo = panel.querySelector('#' + PANEL_ID + '-bankcount');
+        bankInfo.parentNode.appendChild(search);
+        bankInfo.parentNode.appendChild(results);
+        search.addEventListener('input', function () {
+          var keyword = search.value.trim();
+          if (!keyword) { results.textContent = ''; return; }
+          var records = loadLocalBank(), matches = [];
+          Object.keys(records).some(function (key) {
+            if (key.indexOf(keyword) < 0) return false;
+            var answer = normalizeAnswer(records[key]);
+            if (answer.type === 'unknown') return false;
+            matches.push(key + '\n' + answerLabel(answer));
+            return matches.length === 10;
+          });
+          results.textContent = matches.join('\n\n') || '未找到匹配的题目';
+        });
+        sync.textContent = '同步题库';
+        sync.id = PANEL_ID + '-syncbank';
+        sync.addEventListener('click', function () { sharedRevision = -1; exchangeReviews(); });
+      }
+    } else setupArkPanel(panel);
     var autoAnswerChk = panel.querySelector('#' + PANEL_ID + '-autoanswer');
     autoAnswerChk.checked = autoAnswerEnabled();
     autoAnswerChk.addEventListener('change', function () {
@@ -2074,7 +2156,7 @@
       } catch (e) { toast('导出失败'); dbg(e); }
     });
 
-    panel.querySelector('#' + PANEL_ID + '-clearbank').addEventListener('click', function () {
+    if (!shared) panel.querySelector('#' + PANEL_ID + '-clearbank').addEventListener('click', function () {
       try {
         if (!confirm('确定清空本地题库（含豆包未验证答案）？')) return;
         localStorage.removeItem(localBankKey());
@@ -2149,11 +2231,13 @@
   }
 
   maybeCreate();
+  if (shared) exchangeReviews();
   setInterval(function () {
     maybeCreate();
     var docs = scanDocs(), videos = allVideos(docs);
     videos.forEach(function (v) { watchVideo(v); });
     syncQuizzes(docs);
+    if (shared) exchangeReviews();
     var enabled = autoNextEnabled() && !isQuizPaused();
     if (isChaoxing) {
       stopSlides();

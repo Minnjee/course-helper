@@ -1,0 +1,131 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { openSlot } = require('../dual');
+
+test('dual: two persistent Edge profiles isolate sessions, playback, quiz pauses and settings', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'course-helper-test-'));
+  const running = new Set();
+  t.after(async()=>{
+    await Promise.all([...running].map(ctx=>ctx.close()));
+    await fs.rm(root,{recursive:true,force:true,maxRetries:4,retryDelay:200});
+  });
+  const url = 'https://mooc1.chaoxing.com/course';
+  const fixture = '<!doctype html><video muted></video><button id="prevNextFocusNext" onclick="turns++">下一节</button>';
+  async function start(slot) {
+    const ctx = await openSlot(slot, {root, headless:true});
+    running.add(ctx);
+    ctx.on('close',()=>running.delete(ctx));
+    ctx.setDefaultTimeout(5000);
+    await ctx.route('**/*', r=>r.fulfill({contentType:'text/html; charset=utf-8',body:fixture}));
+    const p = ctx.pages()[0] || await ctx.newPage();
+    await p.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+    await p.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
+    await p.goto(url);
+    await p.evaluate(()=>{
+      window.turns=0;
+      window.plays=0;
+      const v=document.querySelector('video');
+      Object.defineProperties(v,{
+        paused:{writable:true,value:true},ended:{writable:true,value:false},
+        duration:{value:120},currentTime:{value:10,writable:true}
+      });
+      v.play=()=>{window.plays++;v.paused=false;return Promise.resolve();};
+    });
+    assert.equal(await p.locator('#dsl-profile').textContent(), '账号 '+slot);
+    return p;
+  }
+  const [a,b]=await Promise.all(['A','B'].map(start));
+  const set=(p,id)=>p.evaluate(id=>{
+    document.cookie='sample='+id+'; Max-Age=3600; Path=/; Secure';
+    localStorage.dsl_speed=id==='A'?'1.5':'2';
+    localStorage.dsl_qbank_test=id;
+    localStorage.dsl_autoanswer=localStorage.dsl_autosubmit='1';
+  },id);
+  await Promise.all([set(a,'A'),set(b,'B')]);
+  await a.evaluate(()=>{
+    localStorage.dsl_doubao_bank_test = 'unverified-a';
+    document.body.insertAdjacentHTML('beforeend','<div class="TiMu"><div class="title">共享测试题</div><div class="right_answer">正确答案：B</div></div>');
+  });
+  const tick=async(ms)=>Promise.all([a.clock.runFor(ms),b.clock.runFor(ms)]);
+  await tick(3000);
+  await a.waitForFunction(()=>document.querySelector('#dsl-helper-bankcount').textContent.includes('双账号已同步'));
+  await a.evaluate(()=>document.querySelector('.TiMu').remove());
+  await tick(3000);
+  await b.waitForFunction(()=>!!localStorage['dsl_qbank_'+location.hostname]);
+  assert.deepEqual(await b.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname])),{'共享测试题':{type:'index',index:1}});
+  assert.equal(await b.evaluate(()=>localStorage.dsl_doubao_bank_test),undefined);
+  await b.locator('#dsl-helper-btn').click({force:true});
+  await b.getByPlaceholder('搜索共享题库').fill('共享测试');
+  assert.match(await b.locator('#dsl-helper').textContent(),/共享测试题\s*B/);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(root,'verified.json'),'utf8')),{'共享测试题':{type:'index',index:1}});
+  for(const [p,id] of [[a,'A'],[b,'B']]) {
+    assert.deepEqual(await p.evaluate(()=>[document.cookie,localStorage.dsl_qbank_test,plays,document.querySelector('video').playbackRate]),
+      ['sample='+id,id,1,id==='A'?1.5:2]);
+    assert.equal(await p.locator('#dsl-helper-autonext').isChecked(),true);
+    assert.equal(await p.locator('#dsl-helper-autoanswer').isEnabled(),false);
+  }
+  await b.evaluate(()=>document.body.insertAdjacentHTML('beforeend',
+    '<div class="TiMu"><div class="title">测试</div><input type="radio"></div><button onclick="turns++">提交</button>'));
+  await Promise.all([a,b].map(p=>p.evaluate(()=>{
+    const v=document.querySelector('video'); v.ended=v.paused=true;v.currentTime=120;
+    v.dispatchEvent(new Event('ended'));
+  })));
+  await tick(15000);
+  assert.equal(await a.evaluate(()=>turns),1);
+  assert.equal(await b.evaluate(()=>turns),0);
+  assert.equal(await b.locator('.TiMu input').isChecked(),false);
+  await a.evaluate(()=>document.getElementById('dsl-helper-autonext').click());
+  await a.context().close();
+  assert.equal(await b.evaluate(()=>document.cookie),'sample=B');
+  const again=await start('A');
+  assert.deepEqual(await again.evaluate(()=>[document.cookie,localStorage.dsl_qbank_test,document.getElementById('dsl-helper-autonext').checked]),['sample=A','A',false]);
+  // Check that a new tab inherits the right slot and can play a real, offline video stream.
+  const streams=await Promise.all([again,b].map(async p=>{
+    const tab=await p.context().newPage();
+    await tab.goto(url + '/stream');
+    await tab.evaluate(()=>{
+      localStorage.dsl_autonext='1';
+      const canvas=document.createElement('canvas');
+      canvas.width=160;canvas.height=90;
+      const ctx=canvas.getContext('2d');
+      setInterval(()=>{ctx.fillStyle=Date.now()%200<100?'red':'blue';ctx.fillRect(0,0,160,90);},70);
+      document.querySelector('video').srcObject=canvas.captureStream(12);
+    });
+    await tab.clock.resume();
+    return tab;
+  }));
+  await Promise.all(streams.map(tab=>tab.waitForFunction(()=>{
+    const v=document.querySelector('video');
+    return !v.paused && v.currentTime>0.2;
+  },null,{timeout:12000})));
+  assert.deepEqual(await Promise.all(streams.map(tab=>tab.locator('#dsl-profile').textContent())),['账号 A','账号 B']);
+  await b.goto('https://chaoxing.com.example.org/course');
+  assert.equal(await b.locator('#dsl-profile, #dsl-helper-btn').count(),0);
+  assert.equal(await b.evaluate(()=>window.__courseHelperExchange(-1,[])),null);
+  await b.goto('https://passport2.chaoxing.com/login');
+  assert.equal(await b.locator('#dsl-helper-btn').count(),0);
+});
+
+test('shared bank: reload from disk, reject foreign origins and keep only answer fields', async t=>{
+  const {createStore}=require('../shared-bank');
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'verified-test-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const src=url=>{
+    const frame={url:()=>url};
+    return {frame,page:{mainFrame:()=>frame}};
+  };
+  const local=src('https://mooc1.chaoxing.com/course');
+  const store=createStore(root);
+  assert.equal(store(src('https://mooc1.chaoxing.com.example.com'),-1),null);
+  assert.equal(store(src('https://passport2.chaoxing.com'),-1),null);
+  assert.equal(store({...local,frame:src('https://mooc1.chaoxing.com').frame},-1),null);
+  assert.equal(store(local,-1,[['__proto__',{type:'index',index:0}]]),null);
+  assert.equal(store(local,-1,[['bad',{type:'multiple',indexes:[0,0]}]]),null);
+  const rows=[['题目',{type:'multiple',indexes:[0,2],unrelated:'ignored'}]];
+  const {revision}=store(local,-1,rows);
+  assert.equal(store(local,revision,rows).bank,null);
+  assert.deepEqual(createStore(root)(local,-1).bank,{'题目':{type:'multiple',indexes:[0,2]}});
+});
