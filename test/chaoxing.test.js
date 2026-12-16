@@ -952,3 +952,73 @@ test('doubao: uncertain answers do not block the next batch, only explicit retry
   await page.evaluate(() => replyArk([{ id: 1, answer: 'A' }]));
   await check(9, 1);
 });
+
+// Synthetic test font maps 捩 to a solid rectangle, so we can verify pixels, not just a MIME type.
+const blockFace = '<style>@font-face{font-family:cxsecret;src:url(data:font/ttf;base64,AAEAAAAKAIAAAwAgT1MvMqhIsbUAAAEoAAAAYGNtYXAADGO8AAABkAAAADRnbHlmJ1M1xAAAAcwAAAAYaGVhZDGNoooAAACsAAAANmhoZWEHbgOGAAAA5AAAACRobXR4A+gAAAAAAYgAAAAGbG9jYQAMAAAAAAHEAAAABm1heHAABAAGAAABCAAAACBuYW1lVnWN4gAAAeQAAABgcG9zdG11aM0AAAJEAAAALAABAAAAAQAABIrM6V8PPPUAAwPoAAAAAOdHr0UAAAAA50evRQAAAAAD6AMgAAAAAwACAAAAAAAAAAEAAAOE/5wAAAPoAAAAAAPoAAEAAAAAAAAAAAAAAAAAAAABAAEAAAACAAQAAQAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwPoAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAPz8/PwAAY2ljaQOE/5wAAAOEAGQAAAAAAAAAAAAAAAAAAAAgAAAD6AAAAAAAAAAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAABAABjaf//AABjaf//nJgAAQAAAAAAAAAAAAwAAAABAAAAAAPoAyAAAwAAMREhEQPoAyD84AAAAAQANgABAAAAAAABAAcAAAABAAAAAAACAAcABwADAAEECQABAA4ADgADAAEECQACAA4AHEZpeHR1cmVSZWd1bGFyAEYAaQB4AHQAdQByAGUAUgBlAGcAdQBsAGEAcgACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAECBWJsb2Nr)}.font-cxsecret{font-family:cxsecret}</style>';
+const painted = '<span class="font-cxsecret">捩捩</span>';
+test('doubao: render nested custom glyphs in both stem and choices without sending garbled text', async t => {
+  const html = blockFace + '<p>private</p>' + aiChoice.replace('天空颜色', painted + '<span hidden>hidden</span>')
+    .replace('蓝色', painted) + aiSubmit;
+  const { page, check } = await course(t, '<iframe src="/quiz"></iframe>', 'mooc1.chaoxing.com', {'/quiz':html}, mockArk);
+  await page.frames()[1].evaluate(() => document.fonts.ready.then(() => true));
+  await enableQuiz(page, {}, false);
+  await check(9, 0);
+  const content = await page.evaluate(() => JSON.parse(arkRequests[0].data).messages[1].content);
+  assert.ok(Array.isArray(content));
+  assert.doesNotMatch(JSON.stringify(content), /捩|hidden|private|fake-secret/);
+  const url = content.find(part => part.type === 'image_url').image_url.url;
+  assert.match(url, /^data:image\/png;base64,/);
+  const solidRows = await page.evaluate(async src => {
+    const img = new Image();
+    img.src = src;
+    await img.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = img.width;
+    canvas.height = img.height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img,0,0);
+    const pixels = ctx.getImageData(0,0,img.width,img.height).data;
+    let count = 0;
+    for(let y=0;y<img.height;y++) {
+      let run=0;
+      for(let x=0;x<img.width;x++) {
+        run = pixels[(y*img.width+x)*4]<145 ? run+1 : 0;
+        if(run>37) { count++; break; }
+      }
+    }
+    return count;
+  }, url);
+  assert.ok(solidRows >= 32, 'both lines must contain the two adjacent solid glyphs');
+  await page.evaluate(() => replyArk([{id:1,answer:'B'}]));
+  await check(12, 0);
+  assert.equal(await page.frames()[1].locator('[name=color]').last().isChecked(), true);
+  assert.equal(await page.evaluate(() => arkRequests.length), 1);
+});
+
+test('doubao: missing custom font does not send unreadable text or submit', async t => {
+  const { page, check } = await course(t, '<style>.font-cxsecret{font-family:cxsecret}</style>' +
+    aiChoice.replace('蓝色',painted) + aiSubmit,'mooc1.chaoxing.com',{},mockArk);
+  await enableQuiz(page);
+  await check(15, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 0);
+  assert.match(await page.locator('#dsl-helper-quiz').textContent(), /字体/);
+});
+
+test('doubao: keep IDs aligned across plain and rendered questions, even with reversed responses', async t => {
+  const html = blockFace + aiChoice + aiChoice.replaceAll('color', 'second')
+    .replace('绿色', painted).replace('天空颜色','第二题');
+  const {page, check} = await course(t, html + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await page.evaluate(() => document.fonts.ready.then(() => true));
+  await enableQuiz(page, {}, false);
+  await check(6, 0);
+  const parts = await page.evaluate(() => JSON.parse(arkRequests[0].data).messages[1].content);
+  assert.deepEqual(parts.map(x => x.type), ['text','text','image_url']);
+  assert.match(parts[0].text,/天空颜色/);
+  assert.doesNotMatch(parts[0].text,/捩|第二题/);
+  assert.match(parts[1].text,/id=2/);
+  await page.evaluate(() => replyArk([{id:2,answer:'A'},{id:1,answer:'B'}]));
+  await check(12, 0);
+  assert.equal(await page.locator('[name=second]').first().isChecked(), true);
+  assert.equal(await page.locator('[name=color]').last().isChecked(), true);
+  assert.equal(await page.evaluate(() => arkRequests.length), 1);
+});
