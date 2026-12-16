@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.6.3
+// @version      0.7.0
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，可选豆包补答）
 // @author       1016149993-a11y
 // @license      MIT
@@ -513,6 +513,76 @@
   // ---------- 本地题库持久化（做题后自动积累） ----------
   // 本机做过的正确答案会存入 localStorage，下次遇到相同题目自动使用。
   // 同时支持外部通过 window._courseHelperQuestionBank 注入“只读/补充题库”。
+  // 豆包结果独立存放，避免未批改的猜测变成平台确认的答案。
+  var AI_BANK = 'dsl_doubao_bank_' + location.hostname;
+  var identityCache = new WeakMap();
+
+  function loadAiBank() {
+    try {
+      var data = JSON.parse(localStorage.getItem(AI_BANK) || '{}');
+      if (data && typeof data === 'object' && !Array.isArray(data)) return data;
+    } catch (e) {}
+    return {};
+  }
+
+  function saveAiBank(bank) {
+    try {
+      localStorage.setItem(AI_BANK, JSON.stringify(bank));
+      refreshBankInfo();
+      return true;
+    } catch (e) { return false; }
+  }
+
+  // 特殊字体题用绘制结果匹配，避免同一字符在不同试卷里显示为不同的字。
+  function glyphKey(doc, line) {
+    var png = arkImage(doc, [line]), a = 2166136261, b = 5381;
+    for (var i = 0; i < png.length; i++) {
+      var n = png.charCodeAt(i);
+      a = Math.imul(a ^ n, 16777619);
+      b = Math.imul(b, 33) ^ n;
+    }
+    return png.length + '-' + (a >>> 0) + '-' + (b >>> 0);
+  }
+
+  function aiIdentity(q, spec, cacheKey) {
+    var old = identityCache.get(q);
+    if (old && old.key === cacheKey) return old;
+    var parts = [spec.question].concat(spec.options);
+    if (spec.lines) {
+      try {
+        parts = spec.lines.map(function (line) { return glyphKey(q.ownerDocument, line); });
+      } catch (e) { return null; }
+    }
+    var stem = parts.shift();
+    var id = JSON.stringify([spec.type, !!spec.lines, stem, parts.slice().sort()]);
+    var result = { id: id, options: parts, key: cacheKey };
+    identityCache.set(q, result);
+    return result;
+  }
+
+  function reuseAi(entry, identity, spec) {
+    if (!entry || entry.source !== 'doubao' || entry.verified !== false) return null;
+    if (!spec.options.length) return arkAnswer(spec, entry.value);
+    var options = identity.options;
+    if (!Array.isArray(entry.selected) || !entry.selected.length || new Set(options).size !== options.length) return null;
+    var letters = entry.selected.map(function (value) {
+      return String.fromCharCode(65 + options.indexOf(value));
+    }).join('');
+    return arkAnswer(spec, letters);
+  }
+
+  function aiEntry(identity, spec, answer) {
+    var entry = { source: 'doubao', verified: false, question: spec.question, type: spec.type,
+      options: spec.options, rendered: !!spec.lines, savedAt: Date.now() };
+    if (answer.type === 'text') entry.value = answer.value;
+    else {
+      var indexes = answer.type === 'multiple' ? answer.indexes : [answer.index];
+      entry.selected = indexes.map(function (i) { return identity.options[i]; });
+      entry.value = indexes.map(function (i) { return String.fromCharCode(65 + i); }).join('');
+    }
+    return entry;
+  }
+
   function localBankKey() { return BANK_KEY + location.hostname; }
 
   function loadLocalBank() {
@@ -533,7 +603,10 @@
 
   function refreshBankInfo() {
     var el = document.getElementById(PANEL_ID + '-bankcount');
-    if (el) el.textContent = '本地积累 ' + Object.keys(loadLocalBank()).length + ' 道题';
+    if (!el) return;
+    var count = Object.keys(loadAiBank()).length;
+    el.textContent = '本地积累 ' + Object.keys(loadLocalBank()).length + ' 道题' +
+      (count ? ' · 豆包未验证 ' + count + ' 道题' : '');
   }
 
   function mergeQuestionBank() {
@@ -706,6 +779,15 @@
     });
     if (!updates.length || !saveLocalBank(bank)) return;
     updates.forEach(function (u) { savedReviews.set(u.el, u.key); });
+    var aiBank = loadAiBank(), changed = false;
+    Object.keys(aiBank).forEach(function (id) {
+      var entry = aiBank[id];
+      if (entry && Object.prototype.hasOwnProperty.call(bank, entry.question)) {
+        delete aiBank[id];
+        changed = true;
+      }
+    });
+    if (changed) saveAiBank(aiBank);
     refreshBankInfo();
     dbg('已保存正确答案', updates.length);
   }
@@ -883,15 +965,16 @@
     if (useArk) {
       if (!session || session.paper !== paper) {
         stopArk(doc);
-        session = { paper: paper, answers: new Map(), error: '', busy: false };
+        session = { paper: paper, answers: new Map(), stored: new Set(), error: '', busy: false };
         arkSessions.set(doc, session);
       }
     } else if (session) {
       stopArk(doc);
       session = null;
     }
+    var aiBank = session ? loadAiBank() : {}, changed = false, reused = 0;
     questions.forEach(function (q, index) {
-      var text = texts[index];
+      var text = texts[index], identity, fromModel = false;
       if (info.answers[index]) { pending.push(index); return; }
       var answer = normalizeAnswer(source.getAnswer({ text: text, platform: info.platform, type: 'unknown', el: q }));
       if (answer.type === 'unknown') {
@@ -900,7 +983,13 @@
           var spec = arkQuestion(q), cacheKey = spec && JSON.stringify(spec);
           if (spec && spec.fontPending) { fontReason = spec.fontPending; fontPending++; pending.push(index); return; }
           if (spec && spec.lines) visual++;
+          identity = spec && aiIdentity(q, spec, cacheKey);
           answer = session.answers.get(cacheKey);
+          fromModel = !!answer;
+          if (!answer && identity) {
+            answer = reuseAi(aiBank[identity.id], identity, spec);
+            if (answer) reused++;
+          }
           if (!answer) {
             pending.push(index);
             if (!spec) unsupported++;
@@ -915,12 +1004,20 @@
         }
       }
       if (!applyAnswer(q, answer)) pending.push(index);
+      else if (fromModel && identity && !session.stored.has(cacheKey)) {
+        aiBank[identity.id] = aiEntry(identity, spec, answer);
+        session.stored.add(cacheKey);
+        changed = true;
+      }
       keys.push(answer);
     });
     if (batch.length && !session.busy && !session.error) requestArk(doc, session, batch);
     var status = '已填 ' + (questions.length - pending.length) + '/' + questions.length + ' · 未命中 ' + guesses + ' 题';
     if (session) {
       status += ' · 豆包 ' + aiCount + ' 题';
+      if (changed) session.saveFailed = !saveAiBank(aiBank);
+      if (session.saveFailed) status += ' · 豆包题库保存失败，请检查存储空间';
+      if (reused) status += ' · 复用 ' + reused + ' 题';
       if (visual) status += ' · 字形识别 ' + visual + ' 题';
       if (fontPending) status += ' · ' + fontPending + ' 题' + fontReason;
       if (uncertain) status += ' · ' + uncertain + ' 题答案无效或不确定，可点重试';
@@ -1878,6 +1975,8 @@
     panel.querySelector('#' + PANEL_ID + '-exportbank').addEventListener('click', function () {
       try {
         var bank = loadLocalBank();
+        var aiBank = loadAiBank();
+        if (Object.keys(aiBank).length) bank.__doubao_unverified__ = aiBank;
         var blob = new Blob([JSON.stringify(bank, null, 2)], { type: 'application/json' });
         var url = URL.createObjectURL(blob);
         var a = document.createElement('a');
@@ -1892,8 +1991,9 @@
 
     panel.querySelector('#' + PANEL_ID + '-clearbank').addEventListener('click', function () {
       try {
-        if (!confirm('确定清空本地积累的题库？')) return;
+        if (!confirm('确定清空本地题库（含豆包未验证答案）？')) return;
         localStorage.removeItem(localBankKey());
+        localStorage.removeItem(AI_BANK);
         refreshBankInfo();
         toast('本地题库已清空');
       } catch (e) { toast('清空失败'); }

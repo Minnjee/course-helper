@@ -1036,3 +1036,67 @@ test('doubao: checkbox decoration and inherited font marker do not block multise
   assert.equal(await page.locator('.TiMu input:checked').count(), 2);
   assert.match(await page.locator('#dsl-helper-quiz').textContent(), /已填 1\/1/);
 });
+
+test('doubao bank: reuse after navigation, remap reordered choices, replace on review', async t => {
+  const {page, check} = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page, {}, false);
+  await check(3, 0);
+  await page.evaluate(() => replyArk([{ id:1,answer:'B' }]));
+  await check(9, 0);
+  const stored = () => page.evaluate(() => Object.values(JSON.parse(localStorage['dsl_doubao_bank_' + location.hostname] || '{}')));
+  assert.equal((await stored()).length,1);
+  assert.equal((await stored())[0].verified,false);
+  assert.match(await page.locator('#dsl-helper-bankcount').textContent(),/豆包未验证 1/);
+  await page.reload();
+  await page.evaluate(() => {
+    window.turns=0;
+    const labels = document.querySelectorAll('.TiMu label');
+    labels[0].lastChild.data='A. 蓝色';
+    labels[1].lastChild.data='B. 绿色';
+  });
+  await page.addScriptTag({path:path.resolve(__dirname, '../course-helper.user.js')});
+  await check(9, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length),0);
+  assert.equal(await page.locator('input[name=color]').first().isChecked(),true);
+  await page.evaluate(() => document.querySelector('.TiMu').insertAdjacentHTML('beforeend','<div class="right_answer">正确答案：B</div>'));
+  await check(6, 0);
+  assert.equal((await stored()).length,0);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_'+location.hostname])['天空颜色'].index),1);
+});
+
+test('doubao bank: only accepted answers persist, clearing removes them without silent repopulation', async t => {
+  const {page,check}=await course(t,aiChoice+'<div class="TiMu"><div class="title">填空题</div><textarea></textarea></div>','mooc1.chaoxing.com',{},mockArk);
+  await enableQuiz(page,{},false);
+  await check(3,0);
+  await page.evaluate(()=>replyArk([{id:1,answer:null},{id:2,answer:'蓝色'}]));
+  await check(6,0);
+  const stored=()=>page.evaluate(()=> JSON.parse(localStorage['dsl_doubao_bank_'+location.hostname]||'{}'));
+  assert.equal(Object.keys(await stored()).length,1);
+  assert.doesNotMatch(JSON.stringify(await stored()),/fake-secret|天空颜色/);
+  await page.click('#dsl-helper-btn',{force:true});
+  page.once('dialog',d=>d.accept());
+  await page.click('#dsl-helper-clearbank',{force:true});
+  await check(9,0);
+  assert.deepEqual(await stored(),{});
+});
+
+test('doubao bank: rendered multiselect survives reload without storing an image or requesting again', async t => {
+  const html = blockFace + '<div class="TiMu"><h3 class="title">【多选题】' + painted + '</h3>' +
+    ['甲','乙','丙'].map(x => '<label><input type=checkbox>' + x + '</label>').join('') + '</div>';
+  const {page, check} = await course(t, html, 'mooc1.chaoxing.com', {}, mockArk);
+  await page.evaluate(() => document.fonts.ready.then(() => true));
+  await enableQuiz(page,{},false);
+  await check(6, 0);
+  await page.evaluate(() => replyArk([{id:1,answer:'AC'}]));
+  await check(6, 0);
+  const stored=await page.evaluate(()=>localStorage['dsl_doubao_bank_'+location.hostname]);
+  assert.doesNotMatch(stored,/data:image|fake-secret/);
+  assert.equal(Object.values(JSON.parse(stored))[0].value,'AC');
+  await page.reload();
+  await page.evaluate(() => {window.turns=0;return document.fonts.ready.then(() => true);});
+  await page.addScriptTag({path:path.resolve(__dirname, '../course-helper.user.js')});
+  await check(9,0);
+  assert.equal(await page.evaluate(()=>arkRequests.length),0);
+  assert.equal(await page.locator('.TiMu input:checked').count(),2);
+  assert.match(await page.locator('#dsl-helper-quiz').textContent(),/复用 1 题/);
+});
