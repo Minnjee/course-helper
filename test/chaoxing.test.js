@@ -1022,3 +1022,17 @@ test('doubao: keep IDs aligned across plain and rendered questions, even with re
   assert.equal(await page.locator('[name=color]').last().isChecked(), true);
   assert.equal(await page.evaluate(() => arkRequests.length), 1);
 });
+
+test('doubao: checkbox decoration and inherited font marker do not block multiselect', async t => {
+  const html = blockFace + '<div class="TiMu font-cxsecret" style="font-family:Arial"><h3 class="title">【多选题】多项测试</h3>' +
+    '<ul class="Zy_ulTop">' + ['甲','乙','丙'].map((x,i) => '<li><label><input type=checkbox>' +
+    '<i class="iconfont">&#xe001;</i>' + 'ABC'[i] + '. ' + x + '</label></li>').join('') + '</ul></div>';
+  const {page, check} = await course(t, html + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page, {}, false);
+  await check(9, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 1);
+  await page.evaluate(() => replyArk([{id:1,answer:'AC'}]));
+  await check(9, 0);
+  assert.equal(await page.locator('.TiMu input:checked').count(), 2);
+  assert.match(await page.locator('#dsl-helper-quiz').textContent(), /已填 1\/1/);
+});

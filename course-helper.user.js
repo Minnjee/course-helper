@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.6.2
+// @version      0.6.3
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，可选豆包补答）
 // @author       1016149993-a11y
 // @license      MIT
@@ -317,12 +317,14 @@
       var family = style.fontFamily;
       var names = family.toLowerCase().replace(/["']/g, '').split(/\s*,\s*/);
       var webFont = names.some(function (name) { return fonts.has(name); });
-      var marked = /cxsecret|font-cx/i.test(family) || /[\ue000-\uf8ff]/.test(value);
-      if (marked || webFont && /[\u3400-\u9fff]/.test(value)) {
+      // 多选框的图标可以是私用区字符，不能用它判断整题的字体是否可用。
+      if (/^[\ue000-\uf8ff\s]+$/.test(value) && parent.closest('i, .iconfont, .answerBg, [aria-hidden="true"]')) continue;
+      var marked = /cxsecret|font-cx/i.test(family);
+      if ((marked || webFont) && /[\u3400-\u9fff\ue000-\uf8ff]/.test(value)) {
         state.visual = true;
-        if (!webFont || !doc.fonts.check('26px ' + family, value) ||
-            !names.some(function (name) { return fonts.get(name) === 'loaded'; })) state.wait = true;
+        if (!names.some(function (name) { return fonts.get(name) === 'loaded'; })) state.wait = '字体未就绪';
       }
+      if (/[\ue000-\uf8ff]/.test(value)) state.visual = true;
       runs.push([value, family]);
     }
     return runs;
@@ -331,7 +333,8 @@
   function arkVisual(q, stem, labels, spec) {
     var doc = q.ownerDocument, fonts = new Map();
     if (doc.fonts) doc.fonts.forEach(function (face) {
-      fonts.set(face.family.toLowerCase().replace(/["']/g, ''), face.status);
+      var name = face.family.toLowerCase().replace(/["']/g, '');
+      if (fonts.get(name) !== 'loaded') fonts.set(name, face.status);
     });
     var state = { visual: false, wait: false };
     var lines = [arkRuns(stem, fonts, state)];
@@ -343,9 +346,11 @@
       }
       lines.push(runs);
     });
-    if (!state.visual && (q.querySelector('.font-cxsecret') || q.closest('.font-cxsecret') ||
-        /[\u6360-\u63ff].{0,9}[\u6360-\u63ff]/.test([spec.question].concat(spec.options).join(' ')))) state.wait = true;
-    if (state.wait) return { fontPending: true };
+    // 标记可能只挂在外层容器上，以屏幕实际字形为准。
+    if (!state.visual && ((spec.type === '多选' && fonts.size > 0) || q.querySelector('.font-cxsecret') || q.closest('.font-cxsecret') ||
+        /[\u6360-\u63ff].{0,9}[\u6360-\u63ff]/.test([spec.question].concat(spec.options).join(' ')))) state.visual = true;
+    if (state.wait) return { fontPending: state.wait };
+    if (state.visual && doc.fonts && doc.fonts.status === 'loading') return { fontPending: '字体加载中' };
     if (!state.visual) return spec;
     if (lines.some(function (line) {
       var text = line.map(function (r) { return r[0]; }).join('').trim();
@@ -429,7 +434,7 @@
     var spec = { question: text, type: type, options: options };
     if (!isChaoxing) return spec;
     try { return arkVisual(q, stem, labels, spec); }
-    catch (e) { return { fontPending: true }; }
+    catch (e) { return { fontPending: '读取字形失败' }; }
   }
 
   function arkAnswer(spec, value) {
@@ -866,7 +871,7 @@
     var texts = questions.map(getQuestionText), paper = JSON.stringify(texts);
     if (state && state.sent && state.paper === paper) return;
     var pending = [], keys = [], guesses = 0;
-    var session = arkSessions.get(doc), batch = [], queued = new Set(), aiCount = 0, unsupported = 0, uncertain = 0, visual = 0, fontPending = 0;
+    var session = arkSessions.get(doc), batch = [], queued = new Set(), aiCount = 0, unsupported = 0, uncertain = 0, visual = 0, fontPending = 0, fontReason = '';
     var useArk = arkEnabled();
     if (useArk === null) {
       stopArk(doc);
@@ -893,7 +898,7 @@
         guesses++;
         if (session) {
           var spec = arkQuestion(q), cacheKey = spec && JSON.stringify(spec);
-          if (spec && spec.fontPending) { fontPending++; pending.push(index); return; }
+          if (spec && spec.fontPending) { fontReason = spec.fontPending; fontPending++; pending.push(index); return; }
           if (spec && spec.lines) visual++;
           answer = session.answers.get(cacheKey);
           if (!answer) {
@@ -917,7 +922,7 @@
     if (session) {
       status += ' · 豆包 ' + aiCount + ' 题';
       if (visual) status += ' · 字形识别 ' + visual + ' 题';
-      if (fontPending) status += ' · ' + fontPending + ' 题字体未就绪';
+      if (fontPending) status += ' · ' + fontPending + ' 题' + fontReason;
       if (uncertain) status += ' · ' + uncertain + ' 题答案无效或不确定，可点重试';
       if (unsupported) status += ' · ' + unsupported + ' 题需人工检查';
       if (session.busy) status += ' · 正在请求…';
