@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.6.0
+// @version      0.6.1
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，可选豆包补答）
 // @author       1016149993-a11y
 // @license      MIT
@@ -363,13 +363,14 @@
     }
     function loaded(res) {
       if (!session.busy || arkSessions.get(doc) !== session) return;
+      if (res.status === 404) return finish('HTTP 404，请检查模型是否已开通、模型 ID 和版本');
       if (res.status !== 200) return finish('请求失败 HTTP ' + Number(res.status));
       try {
         var choice = JSON.parse(res.responseText).choices[0];
         if (choice.finish_reason !== 'stop') return finish('回复不完整');
         var rows = JSON.parse(choice.message.content).answers;
         if (!Array.isArray(rows) || rows.length !== batch.length) return finish('答题数量不符');
-        var seen = new Set(), invalid = false;
+        var seen = new Set();
         for (var i = 0; i < rows.length; i++) {
           var id = rows[i].id;
           if (!Number.isInteger(id) || id < 1 || id > batch.length || seen.has(id)) return finish('返回题号异常');
@@ -377,10 +378,10 @@
         }
         rows.forEach(function (row) {
           var spec = batch[row.id - 1], answer = arkAnswer(spec, row.answer);
-          if (answer) session.answers.set(JSON.stringify(spec), answer);
-          else invalid = true;
+          // null 表示本轮已请求但没有可靠答案，继续处理后面的题目。
+          session.answers.set(JSON.stringify(spec), answer);
         });
-        finish(invalid ? '部分答案无效或不确定' : '');
+        finish('');
       } catch (e) { finish('无法解析回复'); }
     }
     try {
@@ -757,7 +758,7 @@
     var texts = questions.map(getQuestionText), paper = JSON.stringify(texts);
     if (state && state.sent && state.paper === paper) return;
     var pending = [], keys = [], guesses = 0;
-    var session = arkSessions.get(doc), batch = [], queued = new Set(), aiCount = 0, unsupported = 0;
+    var session = arkSessions.get(doc), batch = [], queued = new Set(), aiCount = 0, unsupported = 0, uncertain = 0;
     var useArk = arkEnabled();
     if (useArk === null) {
       stopArk(doc);
@@ -788,7 +789,8 @@
           if (!answer) {
             pending.push(index);
             if (!spec) unsupported++;
-            if (spec && batch.length < 8 && !queued.has(cacheKey)) {
+            else if (session.answers.has(cacheKey)) uncertain++;
+            else if (batch.length < 8 && !queued.has(cacheKey)) {
               queued.add(cacheKey);
               batch.push(spec);
             }
@@ -804,6 +806,7 @@
     var status = '已填 ' + (questions.length - pending.length) + '/' + questions.length + ' · 未命中 ' + guesses + ' 题';
     if (session) {
       status += ' · 豆包 ' + aiCount + ' 题';
+      if (uncertain) status += ' · ' + uncertain + ' 题答案无效或不确定，可点重试';
       if (unsupported) status += ' · ' + unsupported + ' 题需人工检查';
       if (session.busy) status += ' · 正在请求…';
       if (session.error) status += ' · ' + session.error + '，可点重试';
@@ -1647,7 +1650,12 @@
     });
     retry.addEventListener('click', function (event) {
       if (!event.isTrusted) return;
-      arkSessions.forEach(function (session) { session.error = ''; });
+      arkSessions.forEach(function (session) {
+        session.error = '';
+        session.answers.forEach(function (answer, key) {
+          if (answer === null) session.answers.delete(key);
+        });
+      });
     });
     refresh();
   }

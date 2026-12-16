@@ -930,3 +930,25 @@ test('doubao: a custom source miss still checks graded local answers before any 
   assert.equal(await page.evaluate(() => arkRequests.length), 0);
   assert.equal(await page.locator('input[name=color]').last().isChecked(), true);
 });
+
+test('doubao: uncertain answers do not block the next batch, only explicit retry resends them', async t => {
+  const html = Array.from({ length: 9 }, (_, i) => aiChoice.replaceAll('color', 'color' + i)
+    .replace('天空颜色', '单选测试' + i)).join('');
+  const { page, check } = await course(t, html + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page);
+  await check(3, 0);
+  await page.evaluate(() => replyArk(Array.from({ length: 8 }, (_, i) => ({ id: i + 1, answer: i ? 'B' : null }))));
+  await check(6, 0);
+  const batches = () => page.evaluate(() => arkRequests.map(r => JSON.parse(JSON.parse(r.data).messages[1].content).map(q => q.question)));
+  assert.deepEqual((await batches()).slice(1), [['单选测试8']]);
+  await page.evaluate(() => replyArk([{ id: 1, answer: 'B' }]));
+  await check(21, 0);
+  assert.equal((await batches()).length, 2);
+  assert.equal(await page.locator('.TiMu input:checked').count(), 8);
+  await page.click('#dsl-helper-btn', {force:true});
+  await page.click('#dsl-helper-arkretry', {force:true});
+  await check(6, 0);
+  assert.deepEqual((await batches()).slice(2), [['单选测试0']]);
+  await page.evaluate(() => replyArk([{ id: 1, answer: 'A' }]));
+  await check(9, 1);
+});
