@@ -1100,3 +1100,21 @@ test('doubao bank: rendered multiselect survives reload without storing an image
   assert.equal(await page.locator('.TiMu input:checked').count(),2);
   assert.match(await page.locator('#dsl-helper-quiz').textContent(),/复用 1 题/);
 });
+
+test('doubao: multiselect with an unused font alias renders after the real quiz font loads', async t => {
+  const html = blockFace + '<div class="TiMu"><div class="Zy_TItle">21 【多选题】' + painted +
+    '</div><ul class="Zy_ulTop">' + ['甲','乙','丙'].map((label,i) =>
+      '<li onclick="this.classList.toggle(\'check_answer_duo\')"><span class="answerBg">' +
+      'ABC'[i] + '</span><span style="font-family:cxsecretUnused, sans-serif">' + label + '</span></li>').join('') +
+    '</ul></div>';
+  const {page, check} = await course(t, html, 'mooc1.chaoxing.com', {}, mockArk);
+  await page.evaluate(() => document.fonts.ready.then(() => true));
+  await enableQuiz(page,{},false);
+  await check(6,0);
+  assert.equal(await page.evaluate(()=>arkRequests.length),1);
+  assert.equal(await page.evaluate(()=>JSON.parse(arkRequests[0].data).messages[1].content.at(-1).type),'image_url');
+  await page.evaluate(()=>replyArk([{id:1,answer:'AC'}]));
+  await check(9,0);
+  assert.equal(await page.locator('.check_answer_duo').count(),2);
+  assert.match(await page.locator('#dsl-helper-bankcount').textContent(),/豆包未验证 1/);
+});

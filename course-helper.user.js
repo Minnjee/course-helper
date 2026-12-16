@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.7.0
+// @version      0.7.1
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，可选豆包补答）
 // @author       1016149993-a11y
 // @license      MIT
@@ -349,7 +349,11 @@
     // 标记可能只挂在外层容器上，以屏幕实际字形为准。
     if (!state.visual && ((spec.type === '多选' && fonts.size > 0) || q.querySelector('.font-cxsecret') || q.closest('.font-cxsecret') ||
         /[\u6360-\u63ff].{0,9}[\u6360-\u63ff]/.test([spec.question].concat(spec.options).join(' ')))) state.visual = true;
-    if (state.wait) return { fontPending: state.wait };
+    // 多选模板可能在选项上声明未注册的备用字体。文档已加载字体时，
+    // 让画布沿用浏览器的实际回退结果，不用单个字体别名阻止整道题。
+    var allowFallback = spec.type === '多选' && doc.fonts && doc.fonts.status === 'loaded' &&
+      Array.from(doc.fonts).some(function (face) { return face.status === 'loaded'; });
+    if (state.wait && !allowFallback) return { fontPending: state.wait };
     if (state.visual && doc.fonts && doc.fonts.status === 'loading') return { fontPending: '字体加载中' };
     if (!state.visual) return spec;
     if (lines.some(function (line) {
@@ -952,7 +956,7 @@
     }
     var texts = questions.map(getQuestionText), paper = JSON.stringify(texts);
     if (state && state.sent && state.paper === paper) return;
-    var pending = [], keys = [], guesses = 0;
+    var pending = [], keys = [], guesses = 0, known = 0;
     var session = arkSessions.get(doc), batch = [], queued = new Set(), aiCount = 0, unsupported = 0, uncertain = 0, visual = 0, fontPending = 0, fontReason = '';
     var useArk = arkEnabled();
     if (useArk === null) {
@@ -977,6 +981,7 @@
       var text = texts[index], identity, fromModel = false;
       if (info.answers[index]) { pending.push(index); return; }
       var answer = normalizeAnswer(source.getAnswer({ text: text, platform: info.platform, type: 'unknown', el: q }));
+      if (answer.type !== 'unknown') known++;
       if (answer.type === 'unknown') {
         guesses++;
         if (session) {
@@ -1012,7 +1017,7 @@
       keys.push(answer);
     });
     if (batch.length && !session.busy && !session.error) requestArk(doc, session, batch);
-    var status = '已填 ' + (questions.length - pending.length) + '/' + questions.length + ' · 未命中 ' + guesses + ' 题';
+    var status = '已填 ' + (questions.length - pending.length) + '/' + questions.length + (session ? ' · 题库命中 ' + (known + reused) : ' · 未命中 ' + guesses) + ' 题';
     if (session) {
       status += ' · 豆包 ' + aiCount + ' 题';
       if (changed) session.saveFailed = !saveAiBank(aiBank);
