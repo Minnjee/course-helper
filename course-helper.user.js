@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.7.1
+// @version      0.7.2
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，可选豆包补答）
 // @author       1016149993-a11y
 // @license      MIT
@@ -684,7 +684,7 @@
 
   function getQuestionText(q) {
     var title = q.querySelector(STEM);
-    if (title) return questionKey(title.textContent);
+    if (title) return questionKey(title.innerText || title.textContent);
     var copy = q.cloneNode(true);
     copy.querySelectorAll([CHOICES, WRITABLE, CORRECT, REVIEW, 'label, ul, input, button, script, style'].join(',')).forEach(function (el) {
       el.remove();
@@ -741,30 +741,68 @@
     return { type: 'text', value: result[1] };
   }
 
-  // 仅在该题明确判对时，才允许把“我的答案”当作正确答案。
+  // 批改页有时把标签和答案拆到不同兄弟节点，或根本没有答案容器。
+  // 只拼接题目中可见的反馈文字，排除题干、作答控件和选项。
+  function feedbackText(q) {
+    var walker = q.ownerDocument.createTreeWalker(q, 4), node, parts = [];
+    var exclude = [STEM, CHOICES, WRITABLE, 'script,style,button,select,[hidden],[aria-hidden="true"]'].join(',');
+    while ((node = walker.nextNode())) {
+      var el = node.parentElement;
+      if (!node.data.trim() || !el || el.closest(exclude)) continue;
+      var label = el.closest('label');
+      if (label && label.querySelector('input,textarea')) continue;
+      if (visible(el)) parts.push(node.data.trim());
+    }
+    return parts.join(' ');
+  }
+
+  function publishedValue(raw, bare) {
+    var cleaned = raw.replace(/[\ue000-\uf8ff\u200b\ufeff]/g, '')
+      .split(/答案解析|试题解析|本题解析|AI\s*讲解|教师评语|解析\s*[：:]/i)[0];
+    var key = cleaned.match(/(?:正确|参考|标准)\s*答案\s*(?:是|为)?\s*[：:]?\s*([\s\S]*)/);
+    if (!key && !bare) return '';
+    var value = (key ? key[1] : cleaned)
+      .split(/我的答案|学生答案|你的答案|得分\s*[：:]?|回答(?:错误|正确)|本题得分/)[0].trim();
+    if (/^(?:暂无|暂未|未公布|未公开|未显示|不显示|不公开|不公布|隐藏|教师未|老师未|暂不|不可见|--|解析)/.test(value)) return '';
+    return value;
+  }
+
   function extractCorrectAnswer(q) {
-    var right = Array.prototype.find.call(q.querySelectorAll(CORRECT), visible);
-    var raw = right ? (right.innerText || right.textContent) : '';
-    if (!raw.trim()) {
-      var blocks = q.querySelectorAll(REVIEW), verified = '';
-      for (var i = 0; i < blocks.length; i++) {
-        if (!visible(blocks[i])) continue;
-        var match = blocks[i].innerText.match(/(?:正确|参考|标准)答案\s*[：:]?\s*([\s\S]+)/);
-        if (match) { raw = match[1]; break; }
-        var own = blocks[i].innerText.match(/我的答案\s*[：:]\s*([\s\S]+?)\s*(?:回答正确|答案正确)\s*$/);
-        if (own) verified = own[1];
+    var raw = '', own = '', title = q.querySelector(STEM);
+    var blocks = q.querySelectorAll(CORRECT + ',' + REVIEW);
+    for (var i = 0; i < blocks.length; i++) {
+      var block = blocks[i];
+      if (!visible(block) || block.closest(STEM + ',' + WRITABLE + ',' + CHOICES)) continue;
+      var text = block.innerText;
+      raw = publishedValue(text, block.matches(CORRECT));
+      if (raw) break;
+      var verified = text.match(/我的答案\s*[：:]\s*([\s\S]+?)\s*(?:回答正确|答案正确)\s*$/);
+      if (verified) own = verified[1];
+    }
+    if (!raw && /(?:正确|参考|标准)\s*答案/.test(q.textContent)) {
+      var feedback = feedbackText(q);
+      if (gradedWork(q.ownerDocument) || /(?:我的|学生|你的)答案\s*[：:]/.test(feedback) ||
+          /^(?:正确|参考|标准)\s*答案\s*[：:]/.test(feedback)) {
+        raw = publishedValue(feedback, false);
       }
-      if (!raw.trim()) raw = verified;
     }
-    if (!raw.trim()) return fullCreditChoice(q);
-    var value = raw.replace(/^\s*(?:正确|参考|标准)?答案\s*[：:]?\s*/, '')
-      .split(/我的答案|学生答案|答案解析|解析[：:]|得分[：:]/)[0].trim();
-    if (!value || /^(暂无|未公布|未公开|未显示|不显示|不公开|不公布|隐藏|我的答案|学生答案|教师未|老师未)/.test(value)) return null;
-    var title = q.querySelector(STEM);
-    if (!title || !/填空|简答/.test(title.textContent)) {
-      var answer = choiceAnswer(value, choices(q));
-      if (answer.type !== 'unknown') return answer;
-    }
+    // 没有公布答案时，只有明确判对或选择题得满分才能使用个人答案。
+    if (!raw) raw = own;
+    if (!raw) return fullCreditChoice(q);
+    var kind = title ? title.textContent : '';
+    if (/填空|简答/.test(kind)) return { type: 'text', value: raw };
+    var value = raw.replace(/[Ａ-Ｈａ-ｈ]/g, function (c) {
+      return String.fromCharCode(c.charCodeAt(0) - 65248);
+    }).replace(/\s*[（(]?\s*\d+(?:\.\d+)?\s*分\s*[）)]?\s*$/, '').trim();
+    if (!value) return null;
+    if (/单选|单项选择/.test(kind) && /^[A-Ha-h][.．、:：]/.test(value)) value = value.charAt(0);
+    if (/^[a-hA-H\s,，、;；]+$/.test(value)) value = value.toUpperCase();
+    var answer = choiceAnswer(value, choices(q));
+    if (answer.type === 'multiple' && /单选|单项选择|判断/.test(kind)) return null;
+    if (answer.type !== 'unknown') return answer;
+    var normalized = optionText(value);
+    if (/^[对错]$/.test(normalized)) return { type: 'text', value: normalized };
+    if (/单选|多选|单项选择|多项选择|判断/.test(kind)) return null;
     return { type: 'text', value: value };
   }
 

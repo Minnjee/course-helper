@@ -1118,3 +1118,53 @@ test('doubao: multiselect with an unused font alias renders after the real quiz 
   assert.equal(await page.locator('.check_answer_duo').count(),2);
   assert.match(await page.locator('#dsl-helper-bankcount').textContent(),/豆包未验证 1/);
 });
+
+test('correction: zero and partial credit use the visible key, not the wrong Doubao response', async t => {
+  const path = '/mooc-ans/work/selectWorkQuestionYiPiYue';
+  const {page,check}=await course(t, '<iframe src="'+path+'"></iframe>', 'mooc1.chaoxing.com', {
+    [path]: '<div class="TiMu"><div class="Zy_TItle">1 【单选题】首都（5分）</div>' +
+      '<div>我的答案：D<i>\ue902</i>0分</div><div><span class="right_answer">正确答案：</span><b>B</b><i>\ue902</i></div>AI讲解</div>' +
+      '<div class="TiMu"><div class="Zy_TItle">2 【多选题】颜色（5分）</div>' +
+      '<div>我的答案：A 2.5分</div><div>正确答案：<b>A</b>、<b>C</b></div>答案解析：略</div>' +
+      '<div class="TiMu"><div class="title">【判断题】判断</div><p>标准答案：错误</p><p>我的答案：对</p></div>' +
+      '<div class="TiMu"><div class="title">【填空题】填词</div><p>我的答案：甲</p><p>参考答案：乙</p>AI讲解</div>' +
+      '<div class="TiMu"><div class="title">保密</div><div>我的答案：A 0分</div><span hidden>正确答案：B</span>AI讲解</div>'
+  });
+  await page.evaluate(() => {
+    localStorage.dsl_autonext='0';
+    localStorage['dsl_doubao_bank_'+location.hostname]=JSON.stringify({a:{question:'首都',value:'D'},b:{question:'颜色',value:'A'},c:{question:'无关',value:'C'}});
+  });
+  await check(6,0);
+  const [known,ai]=await page.evaluate(()=>['dsl_qbank_', 'dsl_doubao_bank_'].map(k=>JSON.parse(localStorage[k+location.hostname]||'{}')));
+  assert.deepEqual(known,{首都:{type:'index',index:1},颜色:{type:'multiple',indexes:[0,2]},判断:{type:'text',value:'错'},填词:{type:'text',value:'乙'}});
+  assert.deepEqual(Object.keys(ai),['c']);
+});
+
+test('correction: plain answer rows, delayed keys and misleading text in the stem', async t => {
+  const {page,check}=await course(t, '<div class="TiMu"><h3 class="title">【单选题】选择正确答案：A 或 B</h3>' +
+    '<label><input type=radio>正确答案：D</label><textarea>正确答案：C</textarea></div>' +
+    '<div class="TiMu"><h3 class="title">【单选题】迟到的答案</h3><div>我的答案：A 回答错误</div>' +
+    '<div id="key">正确答案：暂未公布</div></div>');
+  await page.evaluate(()=>{localStorage.dsl_autonext='0';});
+  await check(6,0);
+  assert.equal(await page.evaluate(()=>localStorage.getItem('dsl_qbank_'+location.hostname)),null);
+  await page.evaluate(()=>{document.getElementById('key').innerHTML='正确答案：<b>Ｃ</b> 解析：说明';});
+  await check(6,0);
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname]||'{}')), {迟到的答案:{type:'index',index:2}});
+});
+
+test('correction: ignore hidden stem metadata and reuse published option instead of stale AI on retry', async t => {
+  const {page,check}=await course(t, '<div class="TiMu"><h3 class="Zy_TItle">1 【单选题】天空颜色<span hidden>原始题号</span>（2分）</h3>' +
+    '<div>我的答案：A 0分</div><div>正确答案为：B. 蓝色</div>AI讲解</div>', 'mooc1.chaoxing.com',{},mockArk);
+  await page.evaluate(()=>{
+    localStorage.dsl_autonext='0';
+    localStorage['dsl_doubao_bank_'+location.hostname]=JSON.stringify({old:{question:'天空颜色',value:'A'}});
+  });
+  await check(6,0);
+  await page.evaluate(html=>{document.querySelector('.TiMu').outerHTML=html;},aiChoice);
+  await enableQuiz(page,{},false);
+  await check(9,0);
+  assert.equal(await page.evaluate(()=>arkRequests.length),0);
+  assert.equal(await page.locator('[name=color]').last().isChecked(),true);
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage['dsl_doubao_bank_'+location.hostname])),{});
+});
