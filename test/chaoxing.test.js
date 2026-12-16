@@ -12,7 +12,7 @@ after(async () => { await browser?.close(); });
 const next = '<button id="prevNextFocusNext" onclick="window.turns++">下一节</button>';
 const chapters = '<a class="active">第一章</a><a onclick="window.turns++">第二章</a>';
 
-async function course(t, html, host = 'mooc1.chaoxing.com', frames = {}) {
+async function course(t, html, host = 'mooc1.chaoxing.com', frames = {}, init, initArg) {
   const page = await browser.newPage();
   t.after(() => page.close());
   const errors = [];
@@ -23,6 +23,7 @@ async function course(t, html, host = 'mooc1.chaoxing.com', frames = {}) {
     body: '<!doctype html>' + (route.request().frame() === page.mainFrame()
       ? html : frames[new URL(route.request().url()).pathname] || '<body></body>')
   }));
+  if (init) await page.addInitScript(init, initArg);
   await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
   await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
   await page.goto('https://' + host + '/course');
@@ -716,4 +717,216 @@ test('quiz: Chaoxing shows 提交 on popok even when its accessible name is 确�
   const { check } = await nestedQuizPrompt(t, '<a role="button" id="popok" aria-label="确定" onclick="turns++">提交</a>');
   await check(9, 1);
   await check(18, 1);
+});
+
+// The extension API is entirely simulated. Never send a real question or API key.
+function mockArk(optedIn = true) {
+  const values = new Map([['dsl_ark_config', { model: 'ep-test', key: 'fake-secret' }],
+    ['dsl_ark_enabled_' + location.hostname, true]]);
+  if (!optedIn) values.clear();
+  window.GM_getValue = (k, fallback) => values.has(k) ? values.get(k) : fallback;
+  window.GM_setValue = (k, v) => values.set(k, v);
+  window.arkRequests = [];
+  window.GM_xmlhttpRequest = req => {
+    window.arkRequests.push(req);
+    return { abort: () => { req.cancelled = true; } };
+  };
+  window.replyArk = (answers, status = 200) => {
+    window.arkRequests.at(-1).onload({ status, responseText: JSON.stringify({
+      choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ answers }) } }]
+    }) });
+  };
+}
+
+const aiChoice = '<div class="TiMu"><div class="Zy_TItle">1 【单选题】天空颜色</div>' +
+  '<label><input name="color" type="radio">A. 绿色</label><label><input name="color" type="radio">B. 蓝色</label></div>';
+const aiSubmit = '<button onclick="turns++">提交</button>';
+
+test('doubao: local hits stay local, misses are batched and applied before a single submit', async t => {
+  const { page, check } = await course(t, '<div>private-user</div>' + aiChoice +
+    '<div class="TiMu"><div class="title">本地题目</div><input name="known" type="radio"></div>' +
+    '<div class="TiMu"><div class="title">多选题</div><ul class="Zy_ulTop"><li><label><input type="checkbox">甲</label></li>' +
+    '<li><label><input type="checkbox">乙</label></li><li><label><input type="checkbox">丙</label></li></ul></div>' +
+    '<div class="TiMu"><div class="title">填空题</div><textarea></textarea></div>' + aiSubmit,
+    'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page, { 本地题目: 0 });
+  await check(12, 0);
+  assert.equal(await page.locator('input[name=known]').isChecked(), true);
+  assert.equal(await page.locator('input[name=color]:checked').count(), 0);
+  const request = await page.evaluate(() => {
+    const req = arkRequests[0];
+    return [arkRequests.length, req.url, req.anonymous, req.headers.Authorization, JSON.parse(req.data)];
+  });
+  assert.deepEqual(request.slice(0, 4), [1, 'https://ark.cn-beijing.volces.com/api/v3/chat/completions', true, 'Bearer fake-secret']);
+  assert.equal(request[4].model, 'ep-test');
+  const payload = request[4].messages[1].content;
+  assert.match(payload, /天空颜色/);
+  assert.match(payload, /蓝色/);
+  assert.doesNotMatch(payload, /本地题目|private-user|fake-secret|chaoxing.com/);
+  await page.evaluate(() => replyArk([{ id: 1, answer: 'B' }, { id: 2, answer: 'AC' }, { id: 3, answer: '赤道' }]));
+  await check(12, 1);
+  assert.equal(await page.locator('input[name=color]').last().isChecked(), true);
+  assert.deepEqual(await page.locator('.TiMu input[type=checkbox]').evaluateAll(els => els.map(x => x.checked)), [true,false,true]);
+  assert.equal(await page.locator('textarea').inputValue(), '赤道');
+  assert.equal(await page.evaluate(() => arkRequests.length), 1);
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify(localStorage) + document.body.innerHTML), /fake-secret|dsl_qbank/);
+});
+
+test('doubao: HTTP failure blocks guesses, submission and automatic retries', async t => {
+  const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page);
+  await check(3, 0);
+  await page.evaluate(() => replyArk([], 401));
+  await check(30, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 1);
+  assert.equal(await page.locator('input[name=color]:checked').count(), 0);
+  assert.match(await page.locator('#dsl-helper-quiz').textContent(), /401/);
+});
+
+test('doubao: invalid option and unsupported image question cannot trigger a guess', async t => {
+  const { page, check } = await course(t, aiChoice + '<div class="TiMu"><b class="title">图示<img src="/img"></b><textarea></textarea></div>' +
+    aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page);
+  await check(3, 0);
+  await page.evaluate(() => replyArk([{ id: 1, answer: 'Z' }]));
+  await check(15, 0);
+  assert.equal(await page.locator('input[name=color]:checked').count(), 0);
+  assert.equal(await page.locator('textarea').inputValue(), '');
+  assert.equal(await page.evaluate(() => arkRequests.length), 1);
+});
+
+test('doubao: delayed reply for an old question cannot answer the replacement', async t => {
+  const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page);
+  await check(3, 0);
+  await page.evaluate(() => {
+    document.querySelector('.Zy_TItle').textContent = '另一道题';
+    replyArk([{ id: 1, answer: 'B' }]);
+  });
+  await check(12, 0);
+  assert.equal(await page.locator('input[name=color]:checked').count(), 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 2);
+});
+
+test('doubao: trusted opt-in, configure, retry, cancel and clear credentials in the panel', async t => {
+  const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk, false);
+  await page.click('#dsl-helper-btn', {force:true});
+  const toggle = page.locator('#dsl-helper-doubao');
+  assert.equal(await toggle.isChecked(), false);
+  const responses = ['', 'ep-demo', 'demo-secret', '-', ''];
+  page.on('dialog', dialog => dialog.accept(responses.shift()));
+  await toggle.click({force:true});
+  assert.equal(await toggle.isChecked(), true);
+  await check(6, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 0);
+  await enableQuiz(page, {}, false);
+  await check(3, 0);
+  assert.equal(await page.evaluate(() => arkRequests[0].headers.Authorization), 'Bearer demo-secret');
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify(localStorage) + document.body.innerHTML), /demo-secret/);
+  await page.evaluate(() => arkRequests[0].ontimeout());
+  await check(6, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 1);
+  await page.click('#dsl-helper-arkretry', {force:true});
+  await check(6, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 2);
+  await page.click('#dsl-helper-arkconfig', {force:true});
+  assert.deepEqual(await page.evaluate(() => GM_getValue('dsl_ark_config')), {});
+  assert.equal(await page.evaluate(() => arkRequests[1].cancelled), true);
+  assert.equal(await toggle.isChecked(), false);
+  assert.equal(await page.evaluate(() => localStorage.dsl_autoanswer), '0');
+  assert.deepEqual(responses, []);
+  await page.evaluate(() => replyArk([{ id: 1, answer: 'B' }]));
+  await check(6, 0);
+  assert.equal(await page.locator('input[name=color]:checked').count(), 0);
+});
+
+test('doubao: deduplicate within paper and send batches sequentially, including judgment questions', async t => {
+  const html = Array.from({length: 10}, (_, i) => aiChoice.replaceAll('color', 'color' + i)
+    .replace('天空颜色', '判断内容' + Math.min(i, 8)).replace('单选题', '判断题')
+    .replace('绿色', '正确').replace('蓝色', '错误')).join('');
+  const { page, check } = await course(t, html + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page);
+  await check(12, 0);
+  const sizes = () => page.evaluate(() => arkRequests.map(req => JSON.parse(JSON.parse(req.data).messages[1].content).length));
+  assert.deepEqual(await sizes(), [8]);
+  await page.evaluate(() => replyArk(Array.from({ length: 8 }, (_, i) => ({id: 8 - i, answer: 'B'}))));
+  await check(9, 0);
+  assert.deepEqual(await sizes(), [8,1]);
+  await page.evaluate(() => replyArk([{id: 1, answer: 'A'}]));
+  await check(9, 1);
+  assert.equal(await page.locator('.TiMu input:checked').count(), 10);
+  assert.deepEqual(await sizes(), [8,1]);
+});
+
+test('doubao: no stored key blocks submission without using the old fallback', async t => {
+  const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await page.evaluate(() => GM_setValue('dsl_ark_config', {}));
+  await enableQuiz(page);
+  await check(12, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 0);
+  assert.equal(await page.locator('input[name=color]:checked').count(), 0);
+});
+
+test('doubao: duplicate IDs, null, and malformed replies never become answers', async t => {
+  const { page, check } = await course(t, aiChoice + '<div class="TiMu"><div class="title">填空题</div><textarea></textarea></div>' +
+    aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page);
+  await check(3, 0);
+  await page.click('#dsl-helper-btn', {force:true});
+  await page.evaluate(() => replyArk([{id:1, answer:'A'}, {id:1, answer:'B'}]));
+  await check(9, 0);
+  await page.click('#dsl-helper-arkretry', {force:true});
+  await check(3, 0);
+  await page.evaluate(() => arkRequests.at(-1).onload({status: 200, responseText:'<html>error'}));
+  await check(9, 0);
+  await page.click('#dsl-helper-arkretry', {force:true});
+  await check(3, 0);
+  await page.evaluate(() => replyArk([{id:1, answer:null}, {id:2, answer:null}]));
+  await check(9, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 3);
+  assert.equal(await page.locator('input[name=color]:checked').count(), 0);
+  assert.equal(await page.locator('textarea').inputValue(), '');
+});
+
+test('doubao: inactive by default and no requests on synthetic clicks', async t => {
+  const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk, false);
+  await page.evaluate(() => {
+    GM_setValue('dsl_ark_config', { model: 'ep-test', key: 'fake-secret' });
+    window.confirm = () => true;
+    document.querySelector('#dsl-helper-doubao').click();
+  });
+  await enableQuiz(page, {}, false);
+  await check(9, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 0);
+  assert.equal(await page.locator('input[name=color]').first().isChecked(), true);
+});
+
+test('doubao: only the parent sends visible Chaoxing question text, options keep display order', async t => {
+  const { page, check } = await course(t, '<iframe src="/work"></iframe>', 'mooc1.chaoxing.com', {
+    '/work': '<div class="TiMu"><div class="Zy_TItle">1 【多选题】颜色<span hidden>private-field</span></div>' +
+      '<ul class="Zy_ulTop">' + ['红', '绿', '蓝'].map((label, i) =>
+        '<li onclick="this.classList.toggle(\'check_answer_duo\')"><span class="answerBg">' +
+        'ABC'[i] + '</span>' + label + '</li>').join('') + '</ul></div>'
+  }, mockArk);
+  await enableQuiz(page, {}, false);
+  await check(6, 0);
+  assert.equal(await page.frames()[1].evaluate(() => arkRequests.length), 0);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(JSON.parse(arkRequests[0].data).messages[1].content)),
+    [{id: 1, question: '颜色', type: '多选', options: ['红', '绿', '蓝']}]);
+  await page.evaluate(() => replyArk([{ id:1, answer:'BC' }]));
+  await check(9, 0);
+  assert.equal(await page.frames()[1].locator('.check_answer_duo').count(), 2);
+  assert.equal(await page.evaluate(() => arkRequests.length), 1);
+});
+
+test('doubao: a custom source miss still checks graded local answers before any paid request', async t => {
+  const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page, {}, false);
+  await page.evaluate(() => {
+    window._courseHelperAnswerSource = { getAnswer: () => ({type: 'unknown'}) };
+    localStorage.setItem('dsl_qbank_' + location.hostname, JSON.stringify({ '天空颜色': 1 }));
+  });
+  await check(12, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 0);
+  assert.equal(await page.locator('input[name=color]').last().isChecked(), true);
 });
