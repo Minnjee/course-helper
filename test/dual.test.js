@@ -155,8 +155,8 @@ for(const slot of ['A','B']) test(slot+': model settings stay in launcher, mock 
     assert.equal(opts.headers.Authorization,'Bearer private-unit-key');
     const sent=JSON.parse(opts.body);
     assert.equal(sent.model,'doubao-test');
-    assert.deepEqual(sent.thinking,{type:'enabled'});
-    assert.equal(sent.max_tokens,8192);
+    assert.deepEqual(sent.thinking,{type:slot==='A'?'enabled':'disabled'});
+    assert.equal(sent.max_tokens,slot==='A'?8192:1536);
     return {status:200,text:async()=>JSON.stringify({choices:[{finish_reason:'stop',
       message:{content:JSON.stringify({answers:[{id:1,answer:'B'}]})}}]})};
   });
@@ -171,6 +171,7 @@ for(const slot of ['A','B']) test(slot+': model settings stay in launcher, mock 
   await p.locator('#dsl-helper-arkconfig').click();
   await p.locator('#dsl-helper-doubao').check();
   await p.waitForFunction(slot=>localStorage['dsl_ark_enabled_'+location.hostname+'_'+slot]==='1',slot);
+  if(slot==='B') await p.locator('#dsl-helper-arkthinking').uncheck();
   await p.locator('#dsl-helper-autoanswer').check();
   await p.locator('#dsl-helper-autosubmit').check();
   await p.locator('#dsl-helper-approve').waitFor({timeout:16000});

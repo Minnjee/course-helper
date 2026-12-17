@@ -809,8 +809,25 @@ test('doubao bank: answers cached before thinking mode are not reused', async t 
   const stored = await page.evaluate(() =>
     Object.values(JSON.parse(localStorage['dsl_doubao_bank_' + location.hostname])));
   assert.equal(stored.length, 1);
-  assert.equal(stored[0].engine, 'thinking-v1');
+  assert.equal(stored[0].engine, 'thinking-v2');
   assert.equal(stored[0].value, 'A');
+});
+
+test('doubao: thinking switch off sends fast-mode request and caches separately', async t => {
+  const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await page.locator('#dsl-helper-btn').click();
+  assert.equal(await page.locator('#dsl-helper-arkthinking').isChecked(), true);
+  await page.locator('#dsl-helper-arkthinking').uncheck();
+  await enableQuiz(page, {}, false);
+  await check(6, 0);
+  const request = await page.evaluate(() => JSON.parse(arkRequests[0].data));
+  assert.deepEqual(request.thinking, { type: 'disabled' });
+  assert.equal(request.max_tokens, 1536);
+  await page.evaluate(() => replyArk([{ id: 1, answer: 'B' }]));
+  await check(6, 0);
+  const stored = await page.evaluate(() =>
+    Object.values(JSON.parse(localStorage['dsl_doubao_bank_' + location.hostname])));
+  assert.equal(stored[0].engine, 'fast-v1');
 });
 
 test('doubao: HTTP failure blocks guesses, submission and automatic retries', async t => {
