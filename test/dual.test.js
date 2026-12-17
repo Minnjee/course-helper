@@ -230,3 +230,29 @@ test('A and B share saved settings but never accept each other’s request token
   await a.handle(src,a.token,'answer',body);
   assert.deepEqual(used,['Bearer mock-one','Bearer mock-two']);
 });
+
+test('dual: both profiles leave the reading notice once, then wait for the video', async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'dual-reading-'));
+  const contexts=[];
+  t.after(async()=>{
+    await Promise.all(contexts.map(ctx=>ctx.close()));
+    await fs.rm(root,{recursive:true,force:true,maxRetries:4});
+  });
+  await Promise.all(['A','B'].map(async slot=>{
+    const ctx=await openSlot(slot,{root,headless:true});
+    contexts.push(ctx);
+    await ctx.route('**/*',r=>{
+      const path=new URL(r.request().url()).pathname;
+      const body=path==='/mooc-ans/knowledge/cards'
+        ? '<main id="pageDiv"><h2>请认真阅读</h2><p>本课程共有六个专题，包含专家视频讲解和章节测试。请留意课程安排。</p></main>'
+        : '<iframe src="/mooc-ans/knowledge/cards"></iframe><button id="prevNextFocusNext" onclick="window.turns++;document.querySelector(\'iframe\').contentDocument.querySelector(\'main\').innerHTML=\'&lt;video&gt;&lt;/video&gt;\'">下一节</button>';
+      return r.fulfill({contentType:'text/html; charset=utf-8',body:'<!doctype html>'+body});
+    });
+    const tab=ctx.pages()[0];
+    await tab.goto('https://mooc1.chaoxing.com/mycourse/studentstudy');
+    await tab.evaluate(()=>window.turns=0);
+    await tab.waitForFunction(()=>window.turns===1,null,{timeout:18000});
+    await tab.waitForFunction(()=>document.querySelector('#dsl-helper-status')?.textContent.includes('视频 1/1'),null,{timeout:8000});
+    assert.equal(await tab.evaluate(()=>window.turns),1);
+  }));
+});

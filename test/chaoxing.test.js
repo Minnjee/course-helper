@@ -970,7 +970,7 @@ test('doubao: only the parent sends visible Chaoxing question text, options keep
   await check(6, 0);
   assert.equal(await page.frames()[1].evaluate(() => arkRequests.length), 0);
   assert.deepEqual(await page.evaluate(() => JSON.parse(JSON.parse(arkRequests[0].data).messages[1].content)),
-    [{id: 1, question: '颜色', type: '多选', options: ['红', '绿', '蓝']}]);
+    [{id: 1, question: '颜色', type: '多选', options: ['A. 红', 'B. 绿', 'C. 蓝']}]);
   await page.evaluate(() => replyArk([{ id:1, answer:'BC' }]));
   await check(9, 0);
   assert.equal(await page.frames()[1].locator('.check_answer_duo').count(), 2);
@@ -1241,7 +1241,7 @@ test('review bank: three feedback rows persist ABD over ABCD and show actual sav
   await page.evaluate(()=>{localStorage.dsl_autonext='0';});
   await check(6,0);
   const saved=await page.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname]));
-  assert.deepEqual(saved['选择三项'],{type:'multiple',indexes:[0,1,3]});
+  assert.deepEqual(saved['选择三项'],{type:'multiple',indexes:[0,1,3],choiceTexts:['甲','乙','丙','丁']});
   assert.deepEqual(saved['填写行业'],{type:'text',value:'未来产业'});
   assert.deepEqual(saved['判断题示例'],{type:'text',value:'对'});
   const details=page.locator('#dsl-helper-review');
@@ -1323,6 +1323,68 @@ test('graded card: compare the visible score beside a checkmark with this questi
   await page.evaluate(()=>localStorage.dsl_autonext='0');
   await check(6,0);
   const result=await page.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname]||'{}'));
-  assert.deepEqual(result,{[title.replace('　',' ')]:{type:'index',index:0},'分值独立':{type:'index',index:0},'后置标记':{type:'index',index:0}});
+  const picked={type:'index',index:0,choiceTexts:['95.5%','92.2%','75%','80%']};
+  assert.deepEqual(result,{[title.replace('　',' ')]:picked,'分值独立':picked,'后置标记':picked});
   assert.match(await page.locator('#dsl-helper-review').textContent(),/第 6 题 · A/);
+});
+
+const readingCard = '<main id="pageDiv"><h2>请认真阅读</h2><p>形势与政策课程说明。本课程共有六个专题，每个专题有专家视频讲解和章节测试。</p></main>';
+async function readingLesson(t, body=readingCard) {
+  return course(t,next+cardFrame,'mooc1.chaoxing.com',{'/mooc-ans/knowledge/cards':body});
+}
+
+test('text card: a stable reading notice advances once with continuous play enabled',async t=>{
+  const {page,check}=await readingLesson(t);
+  await page.evaluate(()=>localStorage.dsl_autonext='0');
+  await check(15,0);
+  await page.evaluate(()=>localStorage.dsl_autonext='1');
+  await check(6,0);
+  await check(6,1);
+  await check(21,1);
+});
+
+test('text card: dynamic text resets the clock and a delayed player cancels the turn',async t=>{
+  const {page,check}=await readingLesson(t);
+  const card=page.frame({url:/knowledge\/cards/});
+  await check(6,0);
+  await card.locator('p').evaluate(p=>p.textContent+='补充说明。');
+  await check(6,0);
+  await card.locator('main').evaluate(el=>el.insertAdjacentHTML('beforeend','<video></video>'));
+  await check(15,0);
+});
+
+test('text card: task placeholders, loading messages and quizzes never trigger a timeout skip',async t=>{
+  const {page,check}=await readingLesson(t,readingCard.replace('</main>','<div class="ans-attach-ct"></div></main>'));
+  const card=page.frame({url:/knowledge\/cards/});
+  await check(15,0);
+  for(const html of ['<p>正在加载，请稍候</p>','<div class="TiMu"></div>','<div class="file-ppt"></div>']){
+    await card.locator('main').evaluate((el,html)=>el.lastElementChild.outerHTML=html,html);
+    await check(15,0);
+  }
+});
+
+test('doubao: preserve leading decimals and letter options, map reversed judgment labels, reject duplicates',async t=>{
+  const row=(type,name,opts)=>'<div class="TiMu"><h3 class="title">【'+type+'题】'+name+'</h3>'+
+    opts.map((s,i)=>'<label><input name="'+name+'" type="'+(type==='多选'?'checkbox':'radio')+'">'+'ABCD'[i]+'. '+s+'</label>').join('')+'</div>';
+  const {page,check}=await course(t,row('单选','decimal',['.25','.15'])+row('单选','letters',['A','C','D','F'])+
+    row('判断','reverse',['错误','正确'])+row('多选','repeat',['甲','乙']), 'mooc1.chaoxing.com',{},mockArk);
+  await enableQuiz(page,{},false);
+  await check(3,0);
+  const data=await page.evaluate(()=>JSON.parse(JSON.parse(arkRequests[0].data).messages[1].content));
+  assert.deepEqual(data[0].options,['A. .25','B. .15']);
+  assert.deepEqual(data[1].options,['A. A','B. C','C. D','D. F']);
+  await page.evaluate(()=>replyArk(['Ｂ','C','对','AA'].map((answer,i)=>({id:i+1,answer}))));
+  await check(6,0);
+  assert.deepEqual(await page.locator('.TiMu').evaluateAll(qs=>qs.map(q=>[...q.querySelectorAll('input')].findIndex(x=>x.checked))),[1,2,1,-1]);
+});
+
+test('reviewed choices follow content when reordered and miss on a changed distractor', async t=>{
+  const {page,check}=await course(t,aiChoice,'mooc1.chaoxing.com',{},mockArk);
+  await enableQuiz(page,{'天空颜色':{type:'index',index:0,choiceTexts:['蓝色','绿色']}},false);
+  await check(6,0);
+  assert.equal(await page.locator('[name=color]').last().isChecked(),true);
+  assert.equal(await page.evaluate(()=>arkRequests.length),0);
+  await page.evaluate(()=>document.querySelector('label').lastChild.data='A. 紫色');
+  await check(6,0);
+  assert.equal(await page.evaluate(()=>arkRequests.length),1);
 });

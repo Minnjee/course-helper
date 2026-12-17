@@ -7,10 +7,18 @@ const path = require('node:path');
 function cleanAnswer(answer) {
   if (!answer || typeof answer !== 'object') return null;
   const valid = n => Number.isInteger(n) && n >= 0 && n < 26;
-  if (answer.type === 'index' && valid(answer.index)) return {type:'index',index:answer.index};
+  function withChoices(clean) {
+    const items=answer.choiceTexts;
+    if (items===undefined) return clean;
+    if (!Array.isArray(items) || items.length<2 || items.length>8 || new Set(items).size!==items.length ||
+        !items.every(x=>typeof x==='string' && x.trim() && x.length<=600) ||
+        !(clean.indexes||[clean.index]).every(i=>i<items.length)) return null;
+    return {...clean,choiceTexts:items};
+  }
+  if (answer.type === 'index' && valid(answer.index)) return withChoices({type:'index',index:answer.index});
   if (answer.type === 'multiple' && Array.isArray(answer.indexes) && answer.indexes.length &&
       answer.indexes.length <= 26 && answer.indexes.every(valid) &&
-      new Set(answer.indexes).size === answer.indexes.length) return {type:'multiple',indexes:answer.indexes};
+      new Set(answer.indexes).size === answer.indexes.length) return withChoices({type:'multiple',indexes:answer.indexes});
   if (answer.type === 'text' && typeof answer.value === 'string' && answer.value.trim() &&
       answer.value.length <= 2000) return {type:'text',value:answer.value};
   return null;
