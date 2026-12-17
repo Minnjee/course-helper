@@ -12,7 +12,7 @@
 
 双开启动器使用单独的 Edge 配置。日常浏览器中的脚本和登录状态保持原样。需要 Microsoft Edge 和 Node.js 20 或更高版本。
 
-1. 在 [GitHub Releases](https://github.com/Minnjee/course-helper/releases/latest) 下载 `CourseHelper-Dual-0.8.4.zip`。解压完整启动器包，双击 `start-dual.cmd`。如果使用 GitHub 源码，第一次启动会通过 npm 安装锁定版本的 playwright-core。也可在安装依赖后运行 `npm run dual`。
+1. 在 [GitHub Releases](https://github.com/Minnjee/course-helper/releases/latest) 下载 `CourseHelper-Dual-0.8.5.zip`。解压完整启动器包，双击 `start-dual.cmd`。如果使用 GitHub 源码，第一次启动会通过 npm 安装锁定版本的 playwright-core。也可在安装依赖后运行 `npm run dual`。
 2. 在蓝色「账号 A」和绿色「账号 B」窗口中分别登录学习通，每个窗口打开一门课。启动器不需要你提供密码，登录会话由各自的 Edge 配置保存。登录失效时自行重新登录。
 3. 双开模式默认连播，分别在 ⚡ 面板中调节倍速或关闭连播。A、B 在学习通课程主站均可分别启用自动答题、豆包和自动提交，每份测验必须点击面板中的确认按钮才会发起提交。未开启豆包时未命中题留空。普通脚本的功能和默认开关不变。
    - 任一窗口点「设置」后，在本机弹窗填写模型 ID 和 API Key，已有密钥时留空可保留原值。A、B 共用模型、密钥和 API 额度。密钥由 Windows 当前用户加密，沿用配置目录中的 `ark-B.xml`。要清除密钥，请先关闭两个窗口的补答，退出启动器后移除该文件。开启补答会向火山方舟发送题目和选项（含特殊字体图片），可能产生费用。新生成的豆包答案仅缓存在作答窗口，平台批改后才共享已确认的答案。
@@ -35,15 +35,16 @@ node shared-bank.js "course-helper-bank-mooc1.chaoxing.com.json"
 
 ## 豆包补答（可选，默认关闭）
 
-1. 在[火山方舟](https://ark.volcengine.com/region:cn-beijing/apikey)创建 API Key，准备自己已开通的[豆包模型 ID](https://docs.volcengine.com/docs/ark/model-list?lang=zh)（`doubao-…`）或对应的推理接入点 ID（`ep-…`）。选择支持[结构化输出](https://console.volcengine.com/ark/region%3Acn-beijing/docs/structured-output-beta)和关闭深度思考的模型。
+1. 在[火山方舟](https://ark.volcengine.com/region:cn-beijing/apikey)创建 API Key，准备自己已开通的[豆包模型 ID](https://docs.volcengine.com/docs/ark/model-list?lang=zh)（`doubao-…`）或对应的推理接入点 ID（`ep-…`）。选择支持[结构化输出](https://console.volcengine.com/ark/region%3Acn-beijing/docs/structured-output-beta)、深度思考和图片输入的模型；当前配置的 `doubao-seed-2-0-mini-…` 这类轻量模型在思考模式下正确率更稳，若仍不满意可换成能力更强的 `doubao-seed-2-0-…` 模型。
 2. [更新脚本](https://raw.githubusercontent.com/Minnjee/course-helper/main/course-helper.user.js)后刷新课程页面。点击右下角 ⚡，先关闭「自动提交」，在「豆包补答」旁点「设置」，依次输入模型 ID 和 API Key。输入框会显示你正在输入的内容，请避免共享屏幕。密钥保存在脚本管理器的脚本存储中，不写入课程页面的 localStorage 或导出的题库。
-3. 勾选「豆包补答」并确认，再开启「自动答题」。开关按主机名保存。脚本先查询已有答案源，只将未命中题目的可见题干、题型、选项和批次内编号发往火山方舟。每批最多 8 道题，可能产生 API 费用。请确保有权发送题目，使用前检查题干中是否含有个人信息。
+3. 勾选「豆包补答」并确认，再开启「自动答题」。开关按主机名保存。脚本先查询已有答案源，只将未命中题目的可见题干、题型、选项和批次内编号发往火山方舟。每批最多 8 道题，默认开启模型深度思考，响应会更慢并消耗更多推理 tokens，可能产生更高的 API 费用。请确保有权发送题目，使用前检查题干中是否含有个人信息。
 4. 面板会显示豆包补答数量和失败原因。支持单选、多选、判断和单空填空。遇到图片题、多空题、无法识别的控件或无效答案时暂停自动提交。个别答案无效或不确定时会跳过该题，继续处理后续批次。点「重试」会保留已有的有效答案。若提示 HTTP 404，请在火山方舟「开通管理」核对模型状态，点击模型名称并复制详情页的完整 Model ID（含版本日期）。接口报错后不自动重试，检查设置或网络后可点「重试」。刷新后会尝试复用已保存的答案，无法匹配的题会重新请求并可能产生费用。
 5. 豆包可能答错，请核对后再提交。实际填入成功的答案会自动存到本站的「豆包未验证」题库，不用先交卷。关闭「豆包补答」会同时关闭本站的自动答题，防止立刻填入兜底答案。在「设置」的模型 ID 输入框中输入 `-` 并确认，即可清除各站共用的密钥。
 
 ### 豆包答案回存
 
 - 在面板「题库」查看已确认答案和豆包未验证答案的数量。开启豆包补答后，脚本先查已有答案源，再复用匹配的豆包记录，最后才向模型请求。关闭豆包时不复用未验证答案。
+- 从 0.8.5 起，未验证答案会记录生成方式。此前旧版本（关闭深度思考）生成的缓存不再被复用，遇到同一道题时会按当前思考模式重新请求并替换；平台已验证的题库不受影响。
 - 题型、题干、选项内容匹配时，脚本按选项内容适配换序。特殊字体题以绘制结果的指纹辅助匹配，不保存图片。导出的原始文字可能仍是乱码。字体、题号或排版变化可能导致无法复用。
 - 批改页出现可确认的答案时，同题干的豆包记录会移除。未公布正确答案时，模型记录仍保持未验证。导出文件中的 `__doubao_unverified__` 包含未验证记录，清空题库会同时清除两类答案。
 

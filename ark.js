@@ -111,13 +111,15 @@ function createArk(root, read=credentials, send=fetch) {
         revision=current;
       }
       if(!config) return null;
-      const {messages}=JSON.parse(data);
+      const {messages,thinking,max_tokens}=JSON.parse(data);
       if(!Array.isArray(messages)||messages.length!==2||messages[0].role!=='system'||messages[1].role!=='user') return null;
+      const mode=thinking&&['enabled','disabled'].includes(thinking.type)?thinking:{type:'enabled'};
+      const tokens=Number.isInteger(max_tokens)&&max_tokens>0&&max_tokens<=16384?max_tokens:8192;
       const res=await send('https://ark.cn-beijing.volces.com/api/v3/chat/completions',{
-        method:'POST',redirect:'error',signal:AbortSignal.timeout(60000),
+        method:'POST',redirect:'error',signal:AbortSignal.timeout(180000),
         headers:{Authorization:'Bearer '+config.key,'Content-Type':'application/json'},
-        body:JSON.stringify({model:config.model,stream:false,thinking:{type:'disabled'},
-          response_format:{type:'json_object'},max_tokens:1536,messages})
+        body:JSON.stringify({model:config.model,stream:false,thinking:mode,
+          response_format:{type:'json_object'},max_tokens:tokens,messages})
       });
       return {status:res.status,responseText:res.status===200?await res.text():''};
     } catch {return null;} finally {active=false;if(op==='configure') editing.delete(root);}

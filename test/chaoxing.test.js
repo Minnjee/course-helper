@@ -775,6 +775,9 @@ test('doubao: local hits stay local, misses are batched and applied before a sin
   });
   assert.deepEqual(request.slice(0, 4), [1, 'https://ark.cn-beijing.volces.com/api/v3/chat/completions', true, 'Bearer fake-secret']);
   assert.equal(request[4].model, 'ep-test');
+  assert.deepEqual(request[4].thinking, { type: 'enabled' });
+  assert.equal(request[4].max_tokens, 8192);
+  assert.match(request[4].messages[0].content, /不确定时 answer 填 null/);
   const payload = request[4].messages[1].content;
   assert.match(payload, /天空颜色/);
   assert.match(payload, /蓝色/);
@@ -786,6 +789,28 @@ test('doubao: local hits stay local, misses are batched and applied before a sin
   assert.equal(await page.locator('textarea').inputValue(), '赤道');
   assert.equal(await page.evaluate(() => arkRequests.length), 1);
   assert.doesNotMatch(await page.evaluate(() => JSON.stringify(localStorage) + document.body.innerHTML), /fake-secret|dsl_qbank/);
+});
+
+test('doubao bank: answers cached before thinking mode are not reused', async t => {
+  const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  const id = JSON.stringify(['单选', false, '天空颜色', ['绿色', '蓝色']]);
+  await page.evaluate(({ id }) => {
+    localStorage['dsl_doubao_bank_' + location.hostname] = JSON.stringify({
+      [id]: { source: 'doubao', verified: false, question: '天空颜色', type: '单选',
+        options: ['绿色', '蓝色'], rendered: false, selected: ['蓝色'], value: 'B', savedAt: 1 }
+    });
+  }, { id });
+  await enableQuiz(page);
+  await check(6, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 1);
+  assert.equal(await page.locator('input[name=color]:checked').count(), 0);
+  await page.evaluate(() => replyArk([{ id: 1, answer: 'A' }]));
+  await check(6, 1);
+  const stored = await page.evaluate(() =>
+    Object.values(JSON.parse(localStorage['dsl_doubao_bank_' + location.hostname])));
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].engine, 'thinking-v1');
+  assert.equal(stored[0].value, 'A');
 });
 
 test('doubao: HTTP failure blocks guesses, submission and automatic retries', async t => {

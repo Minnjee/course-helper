@@ -153,7 +153,10 @@ for(const slot of ['A','B']) test(slot+': model settings stay in launcher, mock 
     requests++;
     assert.equal(url,'https://ark.cn-beijing.volces.com/api/v3/chat/completions');
     assert.equal(opts.headers.Authorization,'Bearer private-unit-key');
-    assert.equal(JSON.parse(opts.body).model,'doubao-test');
+    const sent=JSON.parse(opts.body);
+    assert.equal(sent.model,'doubao-test');
+    assert.deepEqual(sent.thinking,{type:'enabled'});
+    assert.equal(sent.max_tokens,8192);
     return {status:200,text:async()=>JSON.stringify({choices:[{finish_reason:'stop',
       message:{content:JSON.stringify({answers:[{id:1,answer:'B'}]})}}]})};
   });
