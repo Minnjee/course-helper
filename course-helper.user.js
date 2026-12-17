@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.8.3
+// @version      0.8.4
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，可选豆包补答）
 // @author       1016149993-a11y
 // @license      MIT
@@ -811,11 +811,20 @@
     if (!title) return '';
     var stem = title.innerText.normalize('NFKC');
     var max = stem.match(/(?:\(|【(?:单选|多选|判断|填空)题\s*,|本题满分\s*:?)\s*(\d+(?:\.\d+)?)\s*分\s*(?:\)|】|$)/);
+    // 题干与分值有时是相邻节点。只读紧随题干的括号分值，不扫描选项和整卷标题。
+    if (!max) {
+      var sibling = title.nextSibling;
+      while (sibling && (sibling.nodeType === 8 || !sibling.textContent.trim())) sibling = sibling.nextSibling;
+      if (sibling && (sibling.nodeType === 3 || visible(sibling))) {
+        max = sibling.textContent.normalize('NFKC').match(/^\s*\(\s*(\d+(?:\.\d+)?)\s*分\s*\)\s*$/);
+      }
+    }
     var parts = q.innerText.normalize('NFKC').replace(/[\ue000-\uf8ff\u200b\ufeff]/g, ' ')
       .split(/(?:我的|学生|你的)\s*答案\s*:/);
     if (parts.length !== 2) return '';
     var text = parts[1].split(/答案解析|试题解析|本题解析|AI\s*讲解|教师评语|解析\s*:/i)[0].trim();
     if (/回答错误|答案错误|部分正确|未批改|待批改|未作答|不得分|扣分/.test(text)) return '';
+    text = text.replace(/(分)\s*[✓✔√✅]\ufe0f?$/, '$1');
     var score = text.match(/(?:本题|实际|我的)?得分\s*:?\s*(\d+(?:\.\d+)?)\s*(?:分)?(?:\s*\/\s*(\d+(?:\.\d+)?)\s*分?)?\s*$/);
     if (!score && !/填空|简答/.test(stem)) score = text.match(/(\d+(?:\.\d+)?)\s*分\s*$/);
     var value;
@@ -823,6 +832,8 @@
       var limit = Number(score[2] || (max && max[1]));
       if (!(limit > 0) || Number(score[1]) !== limit || (max && Number(max[1]) !== limit)) return '';
       value = text.slice(0,score.index).trim();
+      // 右侧分数前的对勾可能是普通字符。只移除选项后的标记，保留判断题本身的 √。
+      value = value.replace(/^([A-Ha-h,、;\s]+|对|错|正确|错误|√|×|✓|✗)\s*[✓✔√✅]\ufe0f?$/, '$1').trim();
     } else if (/(?:回答正确|答案正确)$/.test(text)) {
       value = text.replace(/(?:回答正确|答案正确)$/, '').trim();
     } else if (perfect && !/得分|满分|分值|未公布/.test(text)) {

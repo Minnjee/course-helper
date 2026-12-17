@@ -1265,3 +1265,22 @@ test('graded scores: a perfect attempt needs both the earned score and the maxim
   await check(6,0);
   assert.deepEqual(await bank(),{'试题':{type:'multiple',indexes:[0,3]}});
 });
+test('graded card: compare the visible score beside a checkmark with this question’s own maximum', async t=>{
+  const path='/mooc-ans/work/selectWorkQuestionYiPiYue';
+  const title='2025年国家统计局调查数据显示，（　）的受访群众对中央八项规定精神贯彻成效表示肯定。';
+  function card(n,stem,score,icon='✓',outside=false) {
+    const limit='<span>（5.0分）</span>';
+    return '<div class="TiMu"><div><span class="Zy_TItle">'+n+' 【单选题】'+stem+(outside?'':limit)+'</span>'+(outside?limit:'')+'</div>'+
+      '<ul class="Zy_ulTop"><li>A、95.5%</li><li>B、92.2%</li><li>C、75%</li><li>D、80%</li></ul>'+
+      '<div class="mark_answer"><b>我的答案：</b>A<div style="float:right"><i>'+icon+'</i><strong>'+score+'</strong> 分</div></div></div>';
+  }
+  const {page,check}=await course(t,'<iframe src="'+path+'"></iframe>','mooc1.chaoxing.com',{
+    [path]:card(6,title,'5.0')+card(7,'分值独立','5','✔',true)+card(8,'部分分','2.5')+
+      card(9,'零分','0.0','✗')+card(10,'判错','5.0','✘')+card(11,'没有得分','','✓')+card(12,'后置标记','5.0','').replace(' 分</div>',' 分✔</div>')
+  });
+  await page.evaluate(()=>localStorage.dsl_autonext='0');
+  await check(6,0);
+  const result=await page.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname]||'{}'));
+  assert.deepEqual(result,{[title.replace('　',' ')]:{type:'index',index:0},'分值独立':{type:'index',index:0},'后置标记':{type:'index',index:0}});
+  assert.match(await page.locator('#dsl-helper-review').textContent(),/第 6 题 · A/);
+});
