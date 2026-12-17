@@ -1,1 +1,5 @@
 node_modules/
+ark-*.xml*
+verified.json
+unverified-*.json
+course-helper-bank-*.json

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网课观看辅助（WeLearn / 学习通 / ULearning）
 // @namespace    local.dsl-course-helper
-// @version      0.8.0
+// @version      0.8.3
 // @description  记忆播放位置、章节跳转、倍速播放（0.5x~16x）、自动下一章节；支持自动答题（默认关闭，可选豆包补答）
 // @author       1016149993-a11y
 // @license      MIT
@@ -56,8 +56,11 @@
   var NEXT_KEY = 'dsl_autonext';
   var CUR_KEY = 'dsl_lastchap';
   var QUIZ_KEY = 'dsl_quizpause_';
+  var dualQuiz = dual && window === window.top &&
+    /^mooc\d+(-ans)?\.chaoxing\.com$/.test(location.hostname) && typeof courseHelperArk === 'function';
   var ANSWER_KEY = 'dsl_autoanswer';
   var SUBMIT_KEY = 'dsl_autosubmit';
+  if (dualQuiz) { ANSWER_KEY += '_' + courseHelperSlot; SUBMIT_KEY += '_' + courseHelperSlot; }
   var BANK_KEY = 'dsl_qbank_';
   var lastQuizTipAt = 0, lastEndedAt = 0, lastActionLocal = 0, noVideoTicks = 0;
   var SPEEDS = [0.5, 1, 1.25, 1.5, 1.75, 2, 3, 4, 8, 16];
@@ -233,11 +236,11 @@
 
   // ---------- 自动答题（默认关闭，面板手动开启） ----------
   function autoAnswerEnabled() {
-    if (dual) return false;
+    if (dual && !dualQuiz) return false;
     try { return localStorage.getItem(ANSWER_KEY) === '1'; } catch (e) { return false; }
   }
   function autoSubmitEnabled() {
-    if (dual) return false;
+    if (dual && !dualQuiz) return false;
     try { return localStorage.getItem(SUBMIT_KEY) === '1'; } catch (e) { return false; }
   }
 
@@ -292,7 +295,8 @@
   var fallbackInputs = new WeakSet();
 
   function arkEnabled() {
-    if (dual) return false;
+    if (dualQuiz) return localStorage.getItem(ARK_ENABLED + '_' + courseHelperSlot) === '1';
+    if (dual && !dualQuiz) return false;
     try { return typeof GM_getValue === 'function' && GM_getValue(ARK_ENABLED, false) === true; }
     catch (e) { return null; }
   }
@@ -465,7 +469,8 @@
   function requestArk(doc, session, batch) {
     var config;
     try { config = GM_getValue(ARK_CONFIG); } catch (e) {}
-    if (!config || !config.key || !config.model || typeof GM_xmlhttpRequest !== 'function') {
+    if (dualQuiz) config = { model: 'local' };
+    if (!dualQuiz && (!config || !config.key || !config.model || typeof GM_xmlhttpRequest !== 'function')) {
       session.error = '请检查豆包设置和脚本权限';
       return;
     }
@@ -510,6 +515,13 @@
       } catch (e) { finish('无法解析回复'); }
     }
     try {
+      if (dualQuiz) {
+        session.request = {abort: function () { session.busy = false; }};
+        courseHelperArk('answer', JSON.stringify(body)).then(function (res) {
+          if (res) loaded(res); else finish('请检查双开豆包设置后重试');
+        }).catch(function () { finish('启动器连接失败'); });
+        return;
+      }
       session.request = GM_xmlhttpRequest({
         method: 'POST', url: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions',
         anonymous: true, redirect: 'error', timeout: 60000,
@@ -608,6 +620,15 @@
     var rows = Array.from(pendingReviews.entries()).slice(0, 500);
     window.__courseHelperExchange(sharedRevision, rows).then(function (result) {
       if (!result) throw new Error('共享题库不可用');
+      if (result.unverified) {
+        var ai = loadAiBank();
+        Object.keys(result.unverified).forEach(function (id) {
+          var entry = result.unverified[id];
+          if (result.bank && Object.prototype.hasOwnProperty.call(result.bank, entry.question)) return;
+          if (!Object.prototype.hasOwnProperty.call(ai,id)) ai[id] = entry;
+        });
+        if (!saveAiBank(ai)) throw new Error('豆包缓存不可写');
+      }
       if (result.bank) {
         var bank = loadLocalBank();
         Object.keys(result.bank).forEach(function (key) {
@@ -717,7 +738,7 @@
 
   function questionKey(text) {
     return text.replace(/\s+/g, ' ').trim()
-      .replace(/^\d+\s*(?=【(?:单选|多选|判断|填空|简答)题】)/, '')
+      .replace(/^\d+\s*(?=【(?:单选|多选|判断|填空|简答)题(?:】|[,，]))/, '')
       .replace(/^(?:(?:第?\d+[.．、题](?!\d)|[（(]\d+[）)]|[【[(（](?:单项?选择|多项?选择|单选|多选|判断|填空|简答)题?(?:\s*[,，]\s*\d+(?:\.\d+)?\s*分)?[】\])）])\s*)+/, '')
       .replace(/\s*[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]\s*$/, '').trim();
   }
@@ -769,16 +790,47 @@
     return isChaoxing && /\/work\/selectWorkQuestionYiPiYue\/?$/i.test(doc.location.pathname);
   }
 
-  // 部分批改页只公布逐题得分。必须同时读到本题分值和实际得分，半分不算正确。
-  function fullCreditChoice(q) {
-    if (!gradedWork(q.ownerDocument)) return null;
-    var parts = q.innerText.split(/我的答案\s*[：:]/);
-    if (parts.length !== 2) return null;
-    var max = parts[0].match(/[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[）)]/);
-    var result = parts[1].replace(/[\ue000-\uf8ff\s]/g, '').match(/^(对|错|正确|错误|√|×|[A-H,，、]+)(\d+(?:\.\d+)?)分/);
-    if (!max || !result || Number(max[1]) <= 0 || Number(result[2]) !== Number(max[1])) return null;
-    if (/^[A-H]/.test(result[1])) return choiceAnswer(result[1], []);
-    return { type: 'text', value: result[1] };
+  // 有些批改页只显示本次总成绩。仅接受题目前唯一的实得分与试卷满分。
+  function perfectAttempt(doc, questions) {
+    if (!gradedWork(doc) || !questions.length) return false;
+    var first = questions[0].innerText.trim();
+    var body = doc.body.innerText, at = first && body.indexOf(first);
+    if (!(at > 0)) return false;
+    var header = body.slice(0, at).normalize('NFKC');
+    if (/最高分|历史成绩|多次作答|加分|附加题/.test(header)) return false;
+    var max = Array.from(header.matchAll(/满分\s*:?\s*(\d+(?:\.\d+)?)/g));
+    var got = Array.from(header.matchAll(/(?:^|\s)(?:本次成绩|本次得分|最终得分|实际得分|总得分|得分|成绩)\s*:?\s*(\d+(?:\.\d+)?)(?![\d.%])/g));
+    return max.length === 1 && got.length === 1 && Number(max[0][1]) > 0 &&
+      Number(max[0][1]) === Number(got[0][1]);
+  }
+
+  // 本题有单独评分时优先核对，防止错题和部分得分的题被误收。
+  function fullCreditAnswer(q, perfect) {
+    if (!gradedWork(q.ownerDocument)) return '';
+    var title = q.querySelector(STEM);
+    if (!title) return '';
+    var stem = title.innerText.normalize('NFKC');
+    var max = stem.match(/(?:\(|【(?:单选|多选|判断|填空)题\s*,|本题满分\s*:?)\s*(\d+(?:\.\d+)?)\s*分\s*(?:\)|】|$)/);
+    var parts = q.innerText.normalize('NFKC').replace(/[\ue000-\uf8ff\u200b\ufeff]/g, ' ')
+      .split(/(?:我的|学生|你的)\s*答案\s*:/);
+    if (parts.length !== 2) return '';
+    var text = parts[1].split(/答案解析|试题解析|本题解析|AI\s*讲解|教师评语|解析\s*:/i)[0].trim();
+    if (/回答错误|答案错误|部分正确|未批改|待批改|未作答|不得分|扣分/.test(text)) return '';
+    var score = text.match(/(?:本题|实际|我的)?得分\s*:?\s*(\d+(?:\.\d+)?)\s*(?:分)?(?:\s*\/\s*(\d+(?:\.\d+)?)\s*分?)?\s*$/);
+    if (!score && !/填空|简答/.test(stem)) score = text.match(/(\d+(?:\.\d+)?)\s*分\s*$/);
+    var value;
+    if (score) {
+      var limit = Number(score[2] || (max && max[1]));
+      if (!(limit > 0) || Number(score[1]) !== limit || (max && Number(max[1]) !== limit)) return '';
+      value = text.slice(0,score.index).trim();
+    } else if (/(?:回答正确|答案正确)$/.test(text)) {
+      value = text.replace(/(?:回答正确|答案正确)$/, '').trim();
+    } else if (perfect && !/得分|满分|分值|未公布/.test(text)) {
+      value = text;
+    } else return '';
+    if (/简答|论述|第\s*(二|2)\s*空/.test(stem + value)) return '';
+    if (/填空/.test(stem)) return /得分|满分|正确答案/.test(value) ? '' : value;
+    return /^(?:[a-hA-H\s,、;]+|对|错|正确|错误|√|×|✓|✗)$/.test(value) ? value : '';
   }
 
   // 批改页有时把标签和答案拆到不同兄弟节点，或根本没有答案容器。
@@ -807,7 +859,7 @@
     return value;
   }
 
-  function extractCorrectAnswer(q) {
+  function extractCorrectAnswer(q, perfect) {
     var raw = '', own = '', title = q.querySelector(STEM);
     // 批改页按可见标签优先，不依赖选项、分数和反馈框的 CSS 类名。
     if (gradedWork(q.ownerDocument)) {
@@ -833,7 +885,8 @@
     }
     // 没有公布答案时，只有明确判对或选择题得满分才能使用个人答案。
     if (!raw) raw = own;
-    if (!raw) return fullCreditChoice(q);
+    if (!raw) raw = fullCreditAnswer(q, perfect);
+    if (!raw) return null;
     var kind = title ? title.textContent : '';
     if (/填空|简答/.test(kind)) {
       if (/第\s*(?:二|2)\s*空\s*[：:]/.test(raw)) return null;
@@ -875,7 +928,7 @@
         var number = title && title.innerText.trim().match(/^第?\s*(\d+)(?=[\s.、．题【])/);
         var key = getQuestionText(q), answer = info.answers[i];
         var stored = Object.prototype.hasOwnProperty.call(bank, key) && bank[key];
-        var value = !answer ? '未识别公布答案' : !key ? '未识别题干' : '未写入或不一致';
+        var value = !answer ? '缺少可核实的答案或满分记录' : !key ? '未识别题干' : '未写入或不一致';
         if (answer && stored && JSON.stringify(answer) === JSON.stringify(stored)) {
           count++;
           value = answerLabel(stored);
@@ -1073,7 +1126,7 @@
   }
 
   // 连续两轮读到相同的完整试卷后再提交。每轮重新检查开关、控件和按钮。
-  function autoAnswer(info) {
+  function autoAnswer(info, approvedState) {
     var doc = info.doc, questions = info.questions;
     var state = quizStates.get(doc);
     if (!autoAnswerEnabled() || !questions.length) {
@@ -1134,6 +1187,7 @@
           aiCount++;
         }
       }
+      if (dualQuiz && !session && answer.type === 'unknown') { pending.push(index); return; }
       if (!applyAnswer(q, answer)) pending.push(index);
       else if (fromModel && identity && !session.stored.has(cacheKey)) {
         aiBank[identity.id] = aiEntry(identity, spec, answer);
@@ -1176,6 +1230,20 @@
     if (!submit) { quizStatus(status + ' · 等待提交按钮'); return; }
     if (!questions.every(function (q) { return q.isConnected; })) return;
     if (submissionPrompt(doc) || localConfirmation(doc)) return;
+    if (dualQuiz && approvedState !== state) {
+      quizStatus(status + ' · 打开面板确认本次交卷');
+      var approval = document.getElementById(PANEL_ID + '-approve');
+      if (approval) {
+        approval.hidden = false;
+        approval.textContent = '确认提交本次 ' + questions.length + ' 题（可能计分）';
+        approval.onclick = function (event) {
+          if (!event.isTrusted || quizStates.get(doc) !== state || !state.first.isConnected) return;
+          approval.hidden = true;
+          autoAnswer(info, state);
+        };
+      }
+      return;
+    }
     state.sent = Date.now();
     quizStatus(status + ' · 等待平台返回结果');
     submit.click();
@@ -1268,7 +1336,9 @@
     var platform = isChaoxing ? 'chaoxing' : /unipus\.cn$/.test(location.hostname) ? 'unipus' : 'ulearning';
     if (doc.querySelector(QUESTION_ROOTS[platform] + ', ' + QUIZ_SELECTORS[platform])) {
       var questions = findQuestions(doc, platform);
-      return { doc: doc, platform: platform, questions: questions, answers: questions.map(extractCorrectAnswer) };
+      var perfect = perfectAttempt(doc, questions);
+      return { doc: doc, platform: platform, questions: questions,
+        answers: questions.map(function (q) { return extractCorrectAnswer(q, perfect); }) };
     }
     if (/\/(quiz|exam|test|work)(\/|_|\.|$)/i.test(doc.URL) &&
         doc.querySelector('.option, .answer, [class*="question"], textarea, form input[type="radio"], form input[type="checkbox"]')) {
@@ -1752,6 +1822,8 @@
   // 通用自动播放：非优学院页面（学习通等）下，主循环自动播放暂停中的视频
   function autoPlayVideos(vids) {
     vids = vids || allVideos();
+    // Starting a sibling makes Chaoxing pause the current player.
+    if (isChaoxing && vids.some(function (v) { return !v.paused && !videoFinished(v); })) return;
     for (var i = 0; i < vids.length; i++) {
       var v = vids[i];
       if (isChaoxing ? videoFinished(v) || v.seeking || v.error : v._dslAdvanced) continue;
@@ -1938,6 +2010,40 @@
       retry.disabled = !toggle.checked;
       hint.textContent = toggle.checked ? '豆包补答，特殊字体题发送题干和选项图' : '未命中时默认选首项或填 1';
     }
+    if (dualQuiz) {
+      function updateDualArk() {
+        toggle.checked = arkEnabled();
+        retry.disabled = !toggle.checked;
+        hint.textContent = toggle.checked ? 'A、B 共用额度。题干和选项图将发送到火山方舟，可能收费' :
+          '未命中时留空。A、B 共用模型和密钥。开启豆包会向火山方舟发送题目和选项图，可能收费。';
+      }
+      async function connectDualArk(edit) {
+        configure.disabled = toggle.disabled = true;
+        hint.textContent = edit ? '请在豆包设置窗口填写，3 分钟后超时，可重新打开。' : '正在检查本机设置…';
+        try {
+          var model = await courseHelperArk(edit ? 'configure' : 'check');
+          if (!model) { toast(edit ? '设置未更新，可重新点设置' : '请先设置模型 ID 和 API Key'); return; }
+          if (!edit) localStorage.setItem(ARK_ENABLED + '_' + courseHelperSlot, '1');
+          resetArk();
+          toast(edit ? '模型和密钥已在本机加密保存' : '已开启豆包补答');
+        } catch (e) {
+          toast('设置请求失败，请重试');
+        } finally { configure.disabled = toggle.disabled = false; updateDualArk(); }
+      }
+      configure.onclick = function (e) { if (e.isTrusted) connectDualArk(true); };
+      toggle.onchange = function (e) {
+        if (!e.isTrusted) { updateDualArk(); return; }
+        if (toggle.checked) { connectDualArk(false); return; }
+        localStorage.setItem(ARK_ENABLED + '_' + courseHelperSlot, '0');
+        localStorage.setItem(ANSWER_KEY, '0');
+        panel.querySelector('#' + PANEL_ID + '-autoanswer').checked = false;
+        resetArk();
+        updateDualArk();
+      };
+      retry.onclick = function (e) { if (e.isTrusted) resetArk(); };
+      updateDualArk();
+      return;
+    }
     function saveSettings() {
       var old = GM_getValue(ARK_CONFIG, {});
       var model = window.prompt('火山方舟已开通的豆包模型 ID 或推理接入点 ID（ep-…）。输入 - 可清除本脚本保存的密钥。', old.model || '');
@@ -2090,12 +2196,22 @@
 
     if (dual) {
       panel.querySelector('b').textContent = '⚡ 账号 ' + courseHelperSlot + ' · 连播';
-      ['autoanswer', 'autosubmit', 'doubao', 'arkconfig', 'arkretry'].forEach(function (name) {
-        var control = panel.querySelector('#' + PANEL_ID + '-' + name);
-        control.disabled = true;
-        control.parentElement.style.display = 'none';
-      });
-      panel.querySelector('#' + PANEL_ID + '-arkhint').textContent = '双开模式遇到测验暂停，请自行作答。';
+      if (dualQuiz) {
+        setupArkPanel(panel);
+        var approval = document.createElement('button');
+        approval.id = PANEL_ID + '-approve';
+        approval.hidden = true;
+        var submitLabel = panel.querySelector('#' + PANEL_ID + '-autosubmit').parentElement;
+        submitLabel.appendChild(document.createTextNode('（逐卷确认）'));
+        submitLabel.after(approval);
+      } else {
+        ['autoanswer', 'autosubmit', 'doubao', 'arkconfig', 'arkretry'].forEach(function (name) {
+          var control = panel.querySelector('#' + PANEL_ID + '-' + name);
+          control.disabled = true;
+          control.parentElement.style.display = 'none';
+        });
+        panel.querySelector('#' + PANEL_ID + '-arkhint').textContent = '双开模式遇到测验暂停，请自行作答。';
+      }
       if (shared) {
         var sync = panel.querySelector('#' + PANEL_ID + '-clearbank');
         var search = document.createElement('input'), results = document.createElement('div');
@@ -2135,6 +2251,7 @@
     var autoSubmitChk = panel.querySelector('#' + PANEL_ID + '-autosubmit');
     autoSubmitChk.checked = autoSubmitEnabled();
     autoSubmitChk.addEventListener('change', function () {
+      if (dualQuiz && !autoSubmitChk.checked) approval.hidden = true;
       try { localStorage.setItem(SUBMIT_KEY, autoSubmitChk.checked ? '1' : '0'); } catch (e) {}
       toast(autoSubmitChk.checked ? '已开启自动提交' : '已关闭自动提交');
     });

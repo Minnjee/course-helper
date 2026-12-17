@@ -13,7 +13,7 @@ const profileRoot = path.join(process.env.LOCALAPPDATA || path.join(os.homedir()
 const script = fs.readFileSync(path.join(__dirname, 'course-helper.user.js'), 'utf8');
 
 // A and B never share a user-data directory, including across restarts.
-async function openSlot(slot, {root = profileRoot, headless = false} = {}) {
+async function openSlot(slot, {root = profileRoot, headless = false, arkFactory = require('./ark').createArk} = {}) {
   if (!['A', 'B'].includes(slot)) throw new Error('无效的账号窗口');
   const context = await chromium.launchPersistentContext(path.join(root, slot), {
     channel: 'msedge', headless, chromiumSandbox:true, viewport:null,
@@ -22,10 +22,14 @@ async function openSlot(slot, {root = profileRoot, headless = false} = {}) {
   try {
     if (!stores.has(root)) stores.set(root, createStore(root));
     await context.exposeBinding('__courseHelperExchange', stores.get(root));
+    const ark = arkFactory(root);
+    await context.exposeBinding('__courseHelperArk', ark.handle);
     // Register before opening the portal. The listener also runs on new tabs and course frames.
     await context.addInitScript({content: `(() => {
       if (location.protocol !== 'https:' || !/(^|\\.)chaoxing\\.com$/i.test(location.hostname)) return;
       const courseHelperSlot = "${slot}";
+      const arkBridge = window.__courseHelperArk;
+      const courseHelperArk = (op,data) => arkBridge('${ark.token}',op,data);
       document.addEventListener('DOMContentLoaded', () => {
         if (window === window.top) {
           const badge = document.createElement('div');
@@ -58,8 +62,12 @@ async function start(slot) {
     if (context && context.pages().length) {
       console.error('账号 ' + slot + ' 未能打开学习通，请检查网络，在对应窗口访问 ' + home);
     } else {
-      console.error('账号 ' + slot + ' 启动失败，请确认已安装 Edge，并关闭该账号上次启动的窗口。');
+      console.error('账号 ' + slot + ' 启动失败。请检查 Edge 是否已安装，或该账号窗口是否已在运行。');
     }
+    const detail = String(err.message || err).split(/\r?\n/);
+    const cause = detail.find(line => /ProcessSingleton|user data directory is already in use|EACCES|EPERM|ENOENT|Access is denied/i.test(line) && !line.includes('--user-data-dir'));
+    console.error('原因：' + detail[0]);
+    if (cause && cause !== detail[0]) console.error(cause.trim().slice(0, 300));
     process.exitCode = 1;
   }
 }

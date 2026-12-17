@@ -77,6 +77,22 @@ test('the final second is not completion, and a replay cancels a pending turn', 
   await check(18, 1);
 });
 
+test('polling never starts a sibling while another video is playing', async t => {
+  const { page, check } = await course(t, next + '<video></video><video></video>');
+  await page.evaluate(() => {
+    window.starts = [];
+    document.querySelectorAll('video').forEach((v, i) => {
+      v.play = () => { window.starts.push(i); return Promise.resolve(); };
+    });
+  });
+  await videoState(page, 0, false);
+  await check(9, 0);
+  assert.deepEqual(await page.evaluate(() => window.starts), []);
+  await videoState(page, 0, true);
+  await check(3, 0);
+  assert.deepEqual(await page.evaluate(() => window.starts), [1]);
+});
+
 test('one ended video cannot trigger the chapter fallback past another video', async t => {
   const { page, check } = await course(t, chapters + '<video></video><video></video>');
   await check(3, 0);
@@ -1206,4 +1222,46 @@ test('review bank: nested feedback rows override a misleading answer class witho
   await check(6,0);
   assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname]||'{}')),
     {'嵌套排版':{type:'multiple',indexes:[0,1,3]}});
+});
+
+test('graded scores: promote only confirmed full-credit attempts and remove matching AI cache',async t=>{
+  const route='/mooc-ans/work/selectWorkQuestionYiPiYue';
+  const q=(title,body)=>'<div class="TiMu"><div class="Zy_TItle">'+title+'</div>'+body+'</div>';
+  const {page,check}=await course(t,'<iframe src="'+route+'"></iframe>','mooc1.chaoxing.com',{
+    [route]:'<p>满分 100 分</p>'+
+      q('1 【多选题，5分】多项','<p>我的答案：Ａ、Ｃ</p><div>本题得分：5.00 分</div>答案解析：略')+
+      q('【判断题】判断（2分）','<p>学生答案：正确</p><div>得分 2 分</div>')+
+      q('【填空题】填词（3分）','<div>我的答案：第一空： 科技创新</div><div>得分：3分</div>')+
+      q('【单选题】比值','<div>我的答案：b 得分 4 / 4 分</div>')+
+      q('【多选题】部分（5分）','<div>我的答案：AC 本题得分：2.5分</div>')+
+      q('【单选题】未批改','<p>我的答案：A 满分 100分</p>')+
+      q('【单选题】错误（2分）','<p>我的答案：B 回答错误 得分 2分</p>')+
+      q('【单选题】有标准答案（2分）','<p>我的答案：A 得分 2分</p><p>正确答案：D</p>')+
+      q('【单选题】只有分值（3分）','<p>我的答案：A</p>答案解析：得分 3分')
+  });
+  await page.evaluate(()=>{
+    localStorage.dsl_autonext='0';
+    localStorage['dsl_doubao_bank_'+location.hostname]=JSON.stringify({a:{question:'多项'},b:{question:'部分'}});
+  });
+  await check(6,0);
+  const [saved,ai]=await page.evaluate(()=>['dsl_qbank_','dsl_doubao_bank_'].map(k=>JSON.parse(localStorage[k+location.hostname])));
+  assert.deepEqual(saved,{'多项':{type:'multiple',indexes:[0,2]},'判断':{type:'text',value:'对'},
+    '填词':{type:'text',value:'科技创新'},'比值':{type:'index',index:1},'有标准答案':{type:'index',index:3}});
+  assert.deepEqual(Object.keys(ai),['b']);
+});
+
+test('graded scores: a perfect attempt needs both the earned score and the maximum',async t=>{
+  const path='/mooc-ans/work/selectWorkQuestionYiPiYue';
+  const {page,check}=await course(t,'<iframe src="'+path+'"></iframe>','mooc1.chaoxing.com',{
+    [path]:'<div>已完成 题量: 2 满分: 100.0</div><div id="grade">本次成绩：80</div>'+
+      '<div class="TiMu"><div class="title">【多选题】试题</div><p>我的答案：AD</p></div>'+
+      '<div class="TiMu"><div class="title">【判断题】反例（5分）</div><p>我的答案：错 得分：0分</p></div>'
+  });
+  await page.evaluate(()=>localStorage.dsl_autonext='0');
+  const bank=()=>page.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname]||'{}'));
+  await check(3,0);
+  assert.deepEqual(await bank(),{});
+  await page.frames()[1].evaluate(()=>document.querySelector('#grade').textContent='本次成绩：100分');
+  await check(6,0);
+  assert.deepEqual(await bank(),{'试题':{type:'multiple',indexes:[0,3]}});
 });

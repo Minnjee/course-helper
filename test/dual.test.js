@@ -65,7 +65,7 @@ test('dual: two persistent Edge profiles isolate sessions, playback, quiz pauses
     assert.deepEqual(await p.evaluate(()=>[document.cookie,localStorage.dsl_qbank_test,plays,document.querySelector('video').playbackRate]),
       ['sample='+id,id,1,id==='A'?1.5:2]);
     assert.equal(await p.locator('#dsl-helper-autonext').isChecked(),true);
-    assert.equal(await p.locator('#dsl-helper-autoanswer').isEnabled(),false);
+    assert.equal(await p.locator('#dsl-helper-autoanswer').isEnabled(),true);
   }
   await b.evaluate(()=>document.body.insertAdjacentHTML('beforeend',
     '<div class="TiMu"><div class="title">测试</div><input type="radio"></div><button onclick="turns++">提交</button>'));
@@ -77,6 +77,21 @@ test('dual: two persistent Edge profiles isolate sessions, playback, quiz pauses
   assert.equal(await a.evaluate(()=>turns),1);
   assert.equal(await b.evaluate(()=>turns),0);
   assert.equal(await b.locator('.TiMu input').isChecked(),false);
+  await b.evaluate(()=>{
+    document.querySelector('.TiMu').outerHTML='<div class="TiMu"><div class="title">共享测试题</div><label><input type="radio" name="r">甲</label><label><input type="radio" name="r">乙</label></div>';
+  });
+  await b.locator('#dsl-helper-autoanswer').check();
+  await b.locator('#dsl-helper-autosubmit').check();
+  await tick(12000);
+  assert.equal(await b.locator('.TiMu input').nth(1).isChecked(),true);
+  const approve=b.locator('#dsl-helper-approve');
+  assert.equal(await approve.isVisible(),true);
+  await approve.evaluate(el=>el.click());
+  await tick(6000);
+  assert.equal(await b.evaluate(()=>turns),0);
+  await approve.click();
+  await tick(6000);
+  assert.equal(await b.evaluate(()=>turns),1);
   await a.evaluate(()=>document.getElementById('dsl-helper-autonext').click());
   await a.context().close();
   assert.equal(await b.evaluate(()=>document.cookie),'sample=B');
@@ -128,4 +143,86 @@ test('shared bank: reload from disk, reject foreign origins and keep only answer
   const {revision}=store(local,-1,rows);
   assert.equal(store(local,revision,rows).bank,null);
   assert.deepEqual(createStore(root)(local,-1).bank,{'题目':{type:'multiple',indexes:[0,2]}});
+});
+
+for(const slot of ['A','B']) test(slot+': model settings stay in launcher, mock answers cached locally, submit waits',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'slot-b-'));
+  const {createArk}=require('../ark');
+  let requests=0;
+  const arkFactory=dir=>createArk(dir,async()=>({model:'doubao-test',key:'private-unit-key'}),async(url,opts)=>{
+    requests++;
+    assert.equal(url,'https://ark.cn-beijing.volces.com/api/v3/chat/completions');
+    assert.equal(opts.headers.Authorization,'Bearer private-unit-key');
+    assert.equal(JSON.parse(opts.body).model,'doubao-test');
+    return {status:200,text:async()=>JSON.stringify({choices:[{finish_reason:'stop',
+      message:{content:JSON.stringify({answers:[{id:1,answer:'B'}]})}}]})};
+  });
+  const ctx=await openSlot(slot,{root,headless:true,arkFactory});
+  t.after(async()=>{await ctx.close();await fs.rm(root,{recursive:true,force:true,maxRetries:4});});
+  await ctx.route('**/*',route=>route.fulfill({contentType:'text/html; charset=utf-8',
+    body:'<!doctype html><video></video><div class="TiMu"><div class="Zy_TItle">1 【单选题】天空颜色</div><label><input name="color" type="radio">A. 绿色</label><label><input name="color" type="radio">B. 蓝色</label></div><button onclick="window.sent=true">提交</button>'}));
+  const p=ctx.pages()[0];
+  p.setDefaultTimeout(6000);
+  await p.goto('https://mooc1.chaoxing.com/course');
+  await p.locator('#dsl-helper-btn').click();
+  await p.locator('#dsl-helper-arkconfig').click();
+  await p.locator('#dsl-helper-doubao').check();
+  await p.waitForFunction(slot=>localStorage['dsl_ark_enabled_'+location.hostname+'_'+slot]==='1',slot);
+  await p.locator('#dsl-helper-autoanswer').check();
+  await p.locator('#dsl-helper-autosubmit').check();
+  await p.locator('#dsl-helper-approve').waitFor({timeout:16000});
+  assert.equal(await p.locator('.TiMu input').nth(1).isChecked(),true);
+  assert.equal(requests,1);
+  assert.equal(await p.evaluate(()=>!!window.sent),false);
+  assert.equal(await p.evaluate(()=>JSON.stringify(localStorage).includes('private-unit-key')),false);
+  assert.equal(await p.evaluate(()=>Object.keys(localStorage).some(k=>k.includes('doubao_bank'))),true);
+  assert.equal(await p.evaluate(()=>window.__courseHelperArk('bad','check')),null);
+  await assert.rejects(fs.access(path.join(root,'verified.json')));
+});
+
+test('import: preserve existing corrections and keep model answers separate on the original host', async t=>{
+  const {importBank,createStore}=require('../shared-bank');
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'bank-import-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const original={type:'index',index:1};
+  const id=JSON.stringify(['单选',false,'题目',['甲','乙']]);
+  const data={test:original,__doubao_unverified__:{[id]:{
+    question:'题目',source:'doubao',verified:false,options:['甲','乙'],value:'A',selected:['甲']
+  }}};
+  assert.deepEqual(importBank(root,data),[1,1]);
+  importBank(root,{test:{type:'index',index:0}});
+  const store=createStore(root);
+  const source=host=>{const frame={url:()=> 'https://'+host+'.chaoxing.com/course'};return {frame,page:{mainFrame:()=>frame}};};
+  const initial=store(source('mooc1'),-1);
+  assert.deepEqual(initial.bank,{test:original});
+  assert.equal(initial.unverified[id].value,'A');
+  assert.equal(store(source('i'),-1).unverified,undefined);
+  assert.equal(store(source('mooc1'),initial.revision).unverified,undefined);
+  assert.throws(()=>importBank(root,{test:{type:'index',index:-1}}));
+});
+
+test('A and B share saved settings but never accept each other’s request tokens', async t=>{
+  const {createArk}=require('../ark');
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'dual-ark-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const file=path.join(root,'ark-B.xml');
+  const read=async dir=>({model:'doubao-test',key:await fs.readFile(path.join(dir,'ark-B.xml'),'utf8')});
+  const used=[];
+  const send=async (_,options)=>{
+    used.push(options.headers.Authorization);
+    return {status:200,text:async()=>'{}'};
+  };
+  const a=createArk(root,read,send), b=createArk(root,read,send);
+  const frame={url:()=> 'https://mooc1.chaoxing.com/course'};
+  const src={frame,page:{mainFrame:()=>frame}};
+  const body=JSON.stringify({messages:[{role:'system'},{role:'user'}]});
+  await fs.writeFile(file,'mock-one');
+  assert.equal(await a.handle(src,b.token,'check'),null);
+  assert.equal(await a.handle(src,a.token,'check'),'doubao-test');
+  await a.handle(src,a.token,'answer',body);
+  await fs.writeFile(file,'mock-two');
+  await fs.utimes(file,100000,100000);
+  assert.equal(await b.handle(src,b.token,'configure'),'doubao-test');
+  await a.handle(src,a.token,'answer',body);
+  assert.deepEqual(used,['Bearer mock-one','Bearer mock-two']);
 });
