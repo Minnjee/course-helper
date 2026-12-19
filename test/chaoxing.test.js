@@ -830,6 +830,44 @@ test('doubao: thinking switch off sends fast-mode request and caches separately'
   assert.equal(stored[0].engine, 'fast-v1');
 });
 
+test('doubao: model switch uses the alternate endpoint and keeps the original API config', async t => {
+  const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await page.locator('#dsl-helper-btn').click();
+  assert.equal(await page.locator('#dsl-helper-arkmodel').inputValue(), 'primary');
+  page.once('dialog',d=>d.accept('ep-test-alt'));
+  await page.locator('#dsl-helper-arkmodel').focus();
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await page.locator('#dsl-helper-arkmodel').inputValue(), 'alt');
+  await enableQuiz(page, {}, false);
+  await check(6, 0);
+  const request = await page.evaluate(() => JSON.parse(arkRequests[0].data));
+  assert.equal(request.model, 'ep-test-alt');
+  assert.equal(request.thinking.type, 'enabled');
+  assert.deepEqual(await page.evaluate(() => GM_getValue('dsl_ark_config')),
+    { model: 'ep-test', key: 'fake-secret' });
+  await page.evaluate(() => replyArk([{ id: 1, answer: 'B' }]));
+  await check(6, 0);
+  const stored = await page.evaluate(() =>
+    Object.values(JSON.parse(localStorage['dsl_doubao_bank_' + location.hostname])));
+  assert.equal(stored[0].engine, 'alt-ep-test-alt-thinking-v2');
+});
+
+test('doubao: retry replaces a request stuck in busy state and starts a new one', async t => {
+  const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await page.locator('#dsl-helper-btn').click();
+  await enableQuiz(page, {}, false);
+  await check(3, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 1);
+  assert.match(await page.locator('#dsl-helper-quiz').textContent(), /正在请求/);
+  await page.locator('#dsl-helper-arkretry').click();
+  await check(3, 0);
+  assert.equal(await page.evaluate(() => arkRequests.length), 2);
+  assert.equal(await page.evaluate(() => arkRequests[0].cancelled), true);
+  await page.evaluate(() => replyArk([{ id: 1, answer: 'B' }]));
+  await check(6, 0);
+  assert.equal(await page.locator('input[name=color]').last().isChecked(), true);
+});
+
 test('doubao: HTTP failure blocks guesses, submission and automatic retries', async t => {
   const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
   await enableQuiz(page);
@@ -1053,6 +1091,36 @@ test('doubao: render nested custom glyphs in both stem and choices without sendi
   assert.equal(await page.evaluate(() => arkRequests.length), 1);
 });
 
+test('doubao: fill-in with unavailable font alias uses visible glyphs, keeps garbled questions pending', async t => {
+  const fill = text => '<div class="TiMu"><h3 class="title">【填空题】'+text+'</h3><textarea></textarea></div>';
+  const html = '<style>.title{font-family:cxsecret,sans-serif}</style>' +
+    fill('中国的首都是____。') + fill('捩捩____') + fill('私用字形&#xe012;____') + fill('替换字符&#xfffd;____');
+  const {page,check} = await course(t, html + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page, {}, false);
+  await check(9, 0);
+  assert.equal(await page.evaluate(()=>arkRequests.length),1);
+  const content=await page.evaluate(()=>JSON.parse(arkRequests[0].data).messages[1].content);
+  assert.deepEqual(content.map(x=>x.type),['text','text','image_url']);
+  assert.doesNotMatch(JSON.stringify(content),/首都|捩|私用字形|替换字符/);
+  await page.evaluate(()=>replyArk([{id:1,answer:'北京'}]));
+  await check(9,0);
+  assert.deepEqual(await page.locator('textarea').evaluateAll(es=>es.map(e=>e.value)),['北京','','','']);
+  assert.match(await page.locator('#dsl-helper-quiz').textContent(),/已填 1\/4.*3 题填空题字形无法确认/);
+});
+
+test('doubao: a missing label font does not block a loaded custom fill-in stem', async t => {
+  const html = blockFace + '<div class="TiMu"><h3 class="title"><span style="font-family:cxsecret-other">填空题</span>' +
+    painted + '____</h3><textarea></textarea></div>';
+  const {page,check}=await course(t,html+aiSubmit,'mooc1.chaoxing.com',{},mockArk);
+  await page.evaluate(()=>document.fonts.ready.then(()=>true));
+  await enableQuiz(page, {}, false);
+  await check(9,0);
+  assert.equal(await page.evaluate(()=>arkRequests.length),1);
+  await page.evaluate(()=>replyArk([{id:1,answer:'示例'}]));
+  await check(9,0);
+  assert.equal(await page.locator('textarea').inputValue(),'示例');
+});
+
 test('doubao: missing custom font does not send unreadable text or submit', async t => {
   const { page, check } = await course(t, '<style>.font-cxsecret{font-family:cxsecret}</style>' +
     aiChoice.replace('蓝色',painted) + aiSubmit,'mooc1.chaoxing.com',{},mockArk);
@@ -1079,6 +1147,17 @@ test('doubao: keep IDs aligned across plain and rendered questions, even with re
   assert.equal(await page.locator('[name=second]').first().isChecked(), true);
   assert.equal(await page.locator('[name=color]').last().isChecked(), true);
   assert.equal(await page.evaluate(() => arkRequests.length), 1);
+});
+
+test('doubao: accept letter arrays only for multiselect and reject malformed or duplicate entries', async t => {
+  const html = ['甲','乙','丙','丁'].map(n=>'<div class="TiMu"><h3 class="title">【多选题】第'+n+'组</h3>'+
+    ['苹果','西瓜','香蕉'].map((label,i)=>'<label><input type="checkbox">'+'ABC'[i]+'. '+label+'</label>').join('')+'</div>').join('');
+  const {page,check} = await course(t, html + aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page, {}, false);
+  await check(6,0);
+  await page.evaluate(()=>replyArk([['C','A'],['A','A'],['AB','C'],['D'],['B']].map((answer,i)=>({id:i+1,answer}))));
+  await check(9,0);
+  assert.deepEqual(await page.locator('.TiMu input').evaluateAll(nodes=>nodes.flatMap((n,i)=>n.checked?[i]:[])),[0,2]);
 });
 
 test('doubao: checkbox decoration and inherited font marker do not block multiselect', async t => {
