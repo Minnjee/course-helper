@@ -1138,6 +1138,8 @@
       var key = JSON.stringify([text, answer]);
       if (savedReviews.get(q) === key) return;
       if (!bank) bank = loadLocalBank();
+      var prev = Object.prototype.hasOwnProperty.call(bank, text) ? bank[text] : null;
+      if (prev && Array.isArray(prev.choiceTexts) && !Array.isArray(answer.choiceTexts)) return;
       bank[text] = answer;
       updates.push({ el: q, key: key, text: text });
     });
@@ -2233,10 +2235,11 @@
       hint.textContent = toggle.checked ? (thinking.checked ? '豆包补答 · 深度思考已开启（较慢）' : '豆包补答 · 快速模式（较易答错）') : '未命中时默认选首项或填 1';
     }
     if (dualQuiz) {
+      var dualPrimaryModel = '';
       function updateDualArk() {
         toggle.checked = arkEnabled();
         thinking.checked = thinkingEnabled();
-        updateModelOptions('');
+        updateModelOptions(dualPrimaryModel);
         retry.disabled = !toggle.checked;
         hint.textContent = toggle.checked ? 'A、B 共用额度。' + (thinking.checked ? '深度思考已开启（较慢），' : '快速模式，') + '题干和选项图将发送到火山方舟，可能收费' :
           '未命中时留空。A、B 共用模型和密钥。开启豆包会向火山方舟发送题目和选项图，可能收费。';
@@ -2247,6 +2250,7 @@
         try {
           var model = await courseHelperArk(edit ? 'configure' : 'check');
           if (!model) { toast(edit ? '设置未更新，可重新点设置' : '请先设置模型 ID 和 API Key'); return; }
+          dualPrimaryModel = model;
           if (!edit) localStorage.setItem(ARK_ENABLED + '_' + courseHelperSlot, '1');
           resetArk();
           toast(edit ? '模型和密钥已在本机加密保存' : '已开启豆包补答');

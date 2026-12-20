@@ -52,7 +52,13 @@ function importBank(root, data) {
     const file=path.join(root,name);
     const old=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{};
     if (!old || Array.isArray(old) || typeof old!=='object') throw new Error('已有题库异常');
-    const json=JSON.stringify({...incoming,...old});
+    const merged = {...incoming,...old};
+    if (name === 'verified.json') {
+      for (const [k, v] of Object.entries(incoming)) {
+        if (Array.isArray(v.choiceTexts) && old[k] && !Array.isArray(old[k].choiceTexts)) merged[k] = v;
+      }
+    }
+    const json=JSON.stringify(merged);
     if (Buffer.byteLength(json)>8*1024*1024) throw new Error('合并题库太大');
     return {file,json};
   });
@@ -87,6 +93,7 @@ function createStore(root) {
       if (!Array.isArray(row) || !validKey(row[0])) return null;
       const answer = cleanAnswer(row[1]);
       if (!answer) return null;
+      if (bank[row[0]] && Array.isArray(bank[row[0]].choiceTexts) && !Array.isArray(answer.choiceTexts)) continue;
       if (JSON.stringify(bank[row[0]]) !== JSON.stringify(answer)) edits[row[0]] = answer;
     }
     if (Object.keys(edits).length) {
