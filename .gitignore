@@ -3,3 +3,6 @@ ark-*.xml*
 verified.json
 unverified-*.json
 course-helper-bank-*.json
+blocked-keys.json
+sync-state.json
+bridge-config.json

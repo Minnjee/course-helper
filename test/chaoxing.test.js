@@ -459,20 +459,24 @@ test('quiz: late review in replacement frame saves only correct answers and reus
   const { page, check } = await course(t, '<iframe src="/work"></iframe>', 'mooc1.chaoxing.com', {
     '/work': '<div class="TiMu"><div class="title">原题</div><span class="answer">我的答案：B</span></div>',
     '/review': `<div class="mark_item"><h3 class="mark_name">1、【多选题】颜色（5.0分）</h3>
+      <ul class="Zy_ulTop"><li>A. 红</li><li>B. 绿</li><li>C. 蓝</li></ul>
       <div class="mark_answer">我的答案：B 正确答案：A、C 答案解析：说明</div></div>
-      <div class="TiMu"><div class="Zy_TItle">首都</div><div class="right_answer">正确答案：B</div></div>
+      <div class="TiMu"><div class="Zy_TItle">首都</div>
+      <ul class="Zy_ulTop"><li>A. 上海</li><li>B. 北京</li></ul>
+      <div class="right_answer">正确答案：B</div></div>
       <div class="TiMu"><div class="title">错误</div><div class="answer">我的答案：D</div></div>`,
     '/retry': `<div class="TiMu"><div class="Zy_TItle">2. 首都</div>
-      <input type="radio" name="x"><input type="radio" name="x"></div>
+      <label><input type="radio" name="x">A. 上海</label><label><input type="radio" name="x">B. 北京</label></div>
       <div class="TiMu"><div class="title">颜色</div>
-      <input type="checkbox"><input type="checkbox"><input type="checkbox"></div>`
+      <label><input type="checkbox">A. 红</label><label><input type="checkbox">B. 绿</label><label><input type="checkbox">C. 蓝</label></div>`
   });
   await page.evaluate(() => { localStorage.dsl_autonext = '0'; });
   await check(6, 0);
   await page.frames()[1].goto('https://mooc1.chaoxing.com/review');
   await check(6, 0);
   assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname] || '{}')), {
-    颜色: { type: 'multiple', indexes: [0, 2] }, 首都: { type: 'index', index: 1 }
+    颜色: { type: 'multiple', indexes: [0, 2], choiceTexts: ['红', '绿', '蓝'] },
+    首都: { type: 'index', index: 1, choiceTexts: ['上海', '北京'] }
   });
   assert.match(await page.locator('#dsl-helper-bankcount').textContent(), /2 道题/);
   await page.frames()[1].goto('https://mooc1.chaoxing.com/retry');
@@ -524,13 +528,13 @@ test('quiz: ignore another form, hidden result templates and inactive quiz frame
 
 test('quiz: partial results with static options never trigger guesses or pollute the bank', async t => {
   const { page, check } = await course(t, `<div class="TiMu"><div class="title">有效</div>
-    <div class="option" onclick="turns++">A. 甲</div><div class="answer_p">正确答案：A</div></div>
-    <div class="TiMu"><div class="title">保密</div><div class="option" onclick="turns++">A. 对</div>
+    <div class="option" onclick="turns++">A. 甲</div><div class="option" onclick="turns++">B. 乙</div><div class="answer_p">正确答案：A</div></div>
+    <div class="TiMu"><div class="title">保密</div><div class="option" onclick="turns++">A. 对</div><div class="option" onclick="turns++">B. 错</div>
       <div class="answer_p">我的答案：A 正确答案：未公布</div></div>`);
   await enableQuiz(page);
   await check(9, 0);
   assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname])), {
-    有效: { type: 'index', index: 0 }
+    有效: { type: 'index', index: 0, choiceTexts: ['甲', '乙'] }
   });
   await page.evaluate(() => { window.confirm = () => true; document.getElementById('dsl-helper-clearbank').click(); });
   await check(6, 0);
@@ -568,15 +572,17 @@ test('quiz: an outer quiz heading does not hold playback after a graded frame re
     'mooc1.chaoxing.com', {
       '/work': '<div class="TiMu"><input type="radio"></div>',
       '/graded': `<div class="mark_item"><b class="mark_name">甲</b>
+        <ul class="Zy_ulTop"><li>A. 选项一</li><li>B. 选项二</li></ul>
         <div class="mark_answer">我的答案：B <span>回答正确</span></div></div>
         <div class="mark_item"><b class="mark_name">乙</b>
+        <ul class="Zy_ulTop"><li>A. 选项一</li><li>B. 选项二</li><li>C. 选项三</li></ul>
         <div class="mark_answer">我的答案：C 回答错误</div></div>`
     });
   await check(9, 0);
   await page.frames()[1].goto('https://mooc1.chaoxing.com/graded');
   await check(12, 1);
   assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname])), {
-    甲: { type: 'index', index: 1 }
+    甲: { type: 'index', index: 1, choiceTexts: ['选项一', '选项二'] }
   });
 });
 
@@ -603,7 +609,7 @@ test('quiz: panel switches drive fill, confirmation, late feedback and the next 
     </div><a class="Btn_blue_1" onclick="document.getElementById('dialog').hidden=false">提交</a>
     <div id="dialog" role="dialog" hidden>确认提交？
     <button onclick="window.turns+=10;setTimeout(() => document.querySelector('#work').innerHTML =
-    '<div class=TiMu><h3 class=Zy_TItle>颜色</h3><span class=Py_answer>我的答案：A 正确答案：B</span></div>', 4100)">确定</button></div></section>`);
+    '<div class=TiMu><h3 class=Zy_TItle>颜色</h3><ul class=Zy_ulTop><li>A. 红</li><li>B. 蓝</li></ul><span class=Py_answer>我的答案：A 正确答案：B</span></div>', 4100)">确定</button></div></section>`);
   await page.evaluate(() => {
     document.getElementById('dsl-helper-btn').click();
     document.getElementById('dsl-helper-autoanswer').click();
@@ -615,7 +621,7 @@ test('quiz: panel switches drive fill, confirmation, late feedback and the next 
   await check(15, 11);
   assert.equal(await page.locator('#dsl-helper-bankcount').textContent(), '本地积累 1 道题');
   assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname])), {
-    颜色: { type: 'index', index: 1 }
+    颜色: { type: 'index', index: 1, choiceTexts: ['红', '蓝'] }
   });
 });
 
@@ -668,7 +674,7 @@ test('quiz: the outer Chaoxing confirmation can confirm only the pending paper',
 test('quiz: only full marks count on a graded page without a public answer key', async t => {
   const review = (id, kind, title, answer, score) => `<div class="TiMu">
     <div class="Zy_TItle">${id} 【${kind}题】${title}（5.0分）</div>
-    <ul class="Zy_ulTop"><li onclick="top.turns+=100">A</li><li>B</li></ul>
+    <ul class="Zy_ulTop"><li onclick="top.turns+=100">A. 甲</li><li>B. 乙</li><li>C. 丙</li></ul>
     <div>我的答案：<span>${answer}</span><i>\ue902</i><span>${score}</span> 分</div>AI讲解</div>`;
   const path = '/mooc-ans/work/selectWorkQuestionYiPiYue';
   const { page, check } = await course(t, next + '<iframe src="' + path + '"></iframe>', 'mooc1.chaoxing.com', {
@@ -678,8 +684,8 @@ test('quiz: only full marks count on a graded page without a public answer key',
   await enableQuiz(page);
   await check(12, 1);
   assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname])), {
-    单选得分: { type: 'index', index: 0 }, 判断得分: { type: 'text', value: '对' },
-    多选得分: { type: 'multiple', indexes: [0, 2] }
+    单选得分: { type: 'index', index: 0, choiceTexts: ['甲', '乙', '丙'] }, 判断得分: { type: 'text', value: '对' },
+    多选得分: { type: 'multiple', indexes: [0, 2], choiceTexts: ['甲', '乙', '丙'] }
   });
 });
 
@@ -1020,7 +1026,7 @@ test('doubao: a custom source miss still checks graded local answers before any 
   await enableQuiz(page, {}, false);
   await page.evaluate(() => {
     window._courseHelperAnswerSource = { getAnswer: () => ({type: 'unknown'}) };
-    localStorage.setItem('dsl_qbank_' + location.hostname, JSON.stringify({ '天空颜色': 1 }));
+    localStorage.setItem('dsl_qbank_' + location.hostname, JSON.stringify({ '天空颜色': { type: 'index', index: 1, choiceTexts: ['绿色', '蓝色'] } }));
   });
   await check(12, 0);
   assert.equal(await page.evaluate(() => arkRequests.length), 0);
@@ -1260,8 +1266,10 @@ test('correction: zero and partial credit use the visible key, not the wrong Dou
   const path = '/mooc-ans/work/selectWorkQuestionYiPiYue';
   const {page,check}=await course(t, '<iframe src="'+path+'"></iframe>', 'mooc1.chaoxing.com', {
     [path]: '<div class="TiMu"><div class="Zy_TItle">1 【单选题】首都（5分）</div>' +
+      '<ul class="Zy_ulTop"><li>A. 上海</li><li>B. 北京</li><li>C. 广州</li><li>D. 深圳</li></ul>' +
       '<div>我的答案：D<i>\ue902</i>0分</div><div><span class="right_answer">正确答案：</span><b>B</b><i>\ue902</i></div>AI讲解</div>' +
       '<div class="TiMu"><div class="Zy_TItle">2 【多选题】颜色（5分）</div>' +
+      '<ul class="Zy_ulTop"><li>A. 红</li><li>B. 绿</li><li>C. 蓝</li></ul>' +
       '<div>我的答案：A 2.5分</div><div>正确答案：<b>A</b>、<b>C</b></div>答案解析：略</div>' +
       '<div class="TiMu"><div class="title">【判断题】判断</div><p>标准答案：错误</p><p>我的答案：对</p></div>' +
       '<div class="TiMu"><div class="title">【填空题】填词</div><p>我的答案：甲</p><p>参考答案：乙</p>AI讲解</div>' +
@@ -1273,25 +1281,31 @@ test('correction: zero and partial credit use the visible key, not the wrong Dou
   });
   await check(6,0);
   const [known,ai]=await page.evaluate(()=>['dsl_qbank_', 'dsl_doubao_bank_'].map(k=>JSON.parse(localStorage[k+location.hostname]||'{}')));
-  assert.deepEqual(known,{首都:{type:'index',index:1},颜色:{type:'multiple',indexes:[0,2]},判断:{type:'text',value:'错'},填词:{type:'text',value:'乙'}});
+  assert.deepEqual(known,{
+    首都:{type:'index',index:1,choiceTexts:['上海','北京','广州','深圳']},
+    颜色:{type:'multiple',indexes:[0,2],choiceTexts:['红','绿','蓝']},
+    判断:{type:'text',value:'错'},
+    填词:{type:'text',value:'乙'}
+  });
   assert.deepEqual(Object.keys(ai),['c']);
 });
 
 test('correction: plain answer rows, delayed keys and misleading text in the stem', async t => {
   const {page,check}=await course(t, '<div class="TiMu"><h3 class="title">【单选题】选择正确答案：A 或 B</h3>' +
     '<label><input type=radio>正确答案：D</label><textarea>正确答案：C</textarea></div>' +
-    '<div class="TiMu"><h3 class="title">【单选题】迟到的答案</h3><div>我的答案：A 回答错误</div>' +
+    '<div class="TiMu"><h3 class="title">【单选题】迟到的答案</h3><ul class="Zy_ulTop"><li>A. 甲</li><li>B. 乙</li><li>C. 丙</li></ul><div>我的答案：A 回答错误</div>' +
     '<div id="key">正确答案：暂未公布</div></div>');
   await page.evaluate(()=>{localStorage.dsl_autonext='0';});
   await check(6,0);
   assert.equal(await page.evaluate(()=>localStorage.getItem('dsl_qbank_'+location.hostname)),null);
   await page.evaluate(()=>{document.getElementById('key').innerHTML='正确答案：<b>Ｃ</b> 解析：说明';});
   await check(6,0);
-  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname]||'{}')), {迟到的答案:{type:'index',index:2}});
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname]||'{}')), {迟到的答案:{type:'index',index:2,choiceTexts:['甲','乙','丙']}});
 });
 
 test('correction: ignore hidden stem metadata and reuse published option instead of stale AI on retry', async t => {
   const {page,check}=await course(t, '<div class="TiMu"><h3 class="Zy_TItle">1 【单选题】天空颜色<span hidden>原始题号</span>（2分）</h3>' +
+    '<ul class="Zy_ulTop"><li>A. 绿色</li><li>B. 蓝色</li></ul>' +
     '<div>我的答案：A 0分</div><div>正确答案为：B. 蓝色</div>AI讲解</div>', 'mooc1.chaoxing.com',{},mockArk);
   await page.evaluate(()=>{
     localStorage.dsl_autonext='0';
@@ -1335,30 +1349,31 @@ test('review bank: three feedback rows persist ABD over ABCD and show actual sav
 test('review bank: nested feedback rows override a misleading answer class without treating commentary as an answer', async t => {
   const path = '/mooc-ans/work/selectWorkQuestionYiPiYue';
   const {page,check}=await course(t,'<iframe src="'+path+'"></iframe>','mooc1.chaoxing.com',{
-    [path]:'<div class="TiMu"><div class="title">【多选题】嵌套排版</div><div class="answer-item">' +
+    [path]:'<div class="TiMu"><div class="title">【多选题】嵌套排版</div><ul class="Zy_ulTop"><li>A. 甲</li><li>B. 乙</li><li>C. 丙</li><li>D. 丁</li></ul><div class="answer-item">' +
       '<p>我的答案：<span class="right_answer">ABCD</span></p><p>正确答案：<span>ABD</span></p><p>答案解析：详细说明</p></div></div>' +
-      '<div class="TiMu"><div class="title">【单选题】不公布</div><div>我的答案：C</div><div>答案解析：正确答案：D</div></div>'
+      '<div class="TiMu"><div class="title">【单选题】不公布</div><ul class="Zy_ulTop"><li>A. 甲</li><li>B. 乙</li><li>C. 丙</li><li>D. 丁</li></ul><div>我的答案：C</div><div>答案解析：正确答案：D</div></div>'
   });
   await page.evaluate(()=>{localStorage.dsl_autonext='0';});
   await check(6,0);
   assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname]||'{}')),
-    {'嵌套排版':{type:'multiple',indexes:[0,1,3]}});
+    {'嵌套排版':{type:'multiple',indexes:[0,1,3],choiceTexts:['甲','乙','丙','丁']}});
 });
 
 test('graded scores: promote only confirmed full-credit attempts and remove matching AI cache',async t=>{
   const route='/mooc-ans/work/selectWorkQuestionYiPiYue';
+  const opts='<ul class="Zy_ulTop"><li>A. 甲</li><li>B. 乙</li><li>C. 丙</li><li>D. 丁</li></ul>';
   const q=(title,body)=>'<div class="TiMu"><div class="Zy_TItle">'+title+'</div>'+body+'</div>';
   const {page,check}=await course(t,'<iframe src="'+route+'"></iframe>','mooc1.chaoxing.com',{
     [route]:'<p>满分 100 分</p>'+
-      q('1 【多选题，5分】多项','<p>我的答案：Ａ、Ｃ</p><div>本题得分：5.00 分</div>答案解析：略')+
+      q('1 【多选题，5分】多项',opts+'<p>我的答案：Ａ、Ｃ</p><div>本题得分：5.00 分</div>答案解析：略')+
       q('【判断题】判断（2分）','<p>学生答案：正确</p><div>得分 2 分</div>')+
       q('【填空题】填词（3分）','<div>我的答案：第一空： 科技创新</div><div>得分：3分</div>')+
-      q('【单选题】比值','<div>我的答案：b 得分 4 / 4 分</div>')+
-      q('【多选题】部分（5分）','<div>我的答案：AC 本题得分：2.5分</div>')+
-      q('【单选题】未批改','<p>我的答案：A 满分 100分</p>')+
-      q('【单选题】错误（2分）','<p>我的答案：B 回答错误 得分 2分</p>')+
-      q('【单选题】有标准答案（2分）','<p>我的答案：A 得分 2分</p><p>正确答案：D</p>')+
-      q('【单选题】只有分值（3分）','<p>我的答案：A</p>答案解析：得分 3分')
+      q('【单选题】比值',opts+'<div>我的答案：b 得分 4 / 4 分</div>')+
+      q('【多选题】部分（5分）',opts+'<div>我的答案：AC 本题得分：2.5分</div>')+
+      q('【单选题】未批改',opts+'<p>我的答案：A 满分 100分</p>')+
+      q('【单选题】错误（2分）',opts+'<p>我的答案：B 回答错误 得分 2分</p>')+
+      q('【单选题】有标准答案（2分）',opts+'<p>我的答案：A 得分 2分</p><p>正确答案：D</p>')+
+      q('【单选题】只有分值（3分）',opts+'<p>我的答案：A</p>答案解析：得分 3分')
   });
   await page.evaluate(()=>{
     localStorage.dsl_autonext='0';
@@ -1366,8 +1381,9 @@ test('graded scores: promote only confirmed full-credit attempts and remove matc
   });
   await check(6,0);
   const [saved,ai]=await page.evaluate(()=>['dsl_qbank_','dsl_doubao_bank_'].map(k=>JSON.parse(localStorage[k+location.hostname])));
-  assert.deepEqual(saved,{'多项':{type:'multiple',indexes:[0,2]},'判断':{type:'text',value:'对'},
-    '填词':{type:'text',value:'科技创新'},'比值':{type:'index',index:1},'有标准答案':{type:'index',index:3}});
+  const c=['甲','乙','丙','丁'];
+  assert.deepEqual(saved,{'多项':{type:'multiple',indexes:[0,2],choiceTexts:c},'判断':{type:'text',value:'对'},
+    '填词':{type:'text',value:'科技创新'},'比值':{type:'index',index:1,choiceTexts:c},'有标准答案':{type:'index',index:3,choiceTexts:c}});
   assert.deepEqual(Object.keys(ai),['b']);
 });
 
@@ -1375,7 +1391,7 @@ test('graded scores: a perfect attempt needs both the earned score and the maxim
   const path='/mooc-ans/work/selectWorkQuestionYiPiYue';
   const {page,check}=await course(t,'<iframe src="'+path+'"></iframe>','mooc1.chaoxing.com',{
     [path]:'<div>已完成 题量: 2 满分: 100.0</div><div id="grade">本次成绩：80</div>'+
-      '<div class="TiMu"><div class="title">【多选题】试题</div><p>我的答案：AD</p></div>'+
+      '<div class="TiMu"><div class="title">【多选题】试题</div><ul class="Zy_ulTop"><li>A. 甲</li><li>B. 乙</li><li>C. 丙</li><li>D. 丁</li></ul><p>我的答案：AD</p></div>'+
       '<div class="TiMu"><div class="title">【判断题】反例（5分）</div><p>我的答案：错 得分：0分</p></div>'
   });
   await page.evaluate(()=>localStorage.dsl_autonext='0');
@@ -1384,7 +1400,7 @@ test('graded scores: a perfect attempt needs both the earned score and the maxim
   assert.deepEqual(await bank(),{});
   await page.frames()[1].evaluate(()=>document.querySelector('#grade').textContent='本次成绩：100分');
   await check(6,0);
-  assert.deepEqual(await bank(),{'试题':{type:'multiple',indexes:[0,3]}});
+  assert.deepEqual(await bank(),{'试题':{type:'multiple',indexes:[0,3],choiceTexts:['甲','乙','丙','丁']}});
 });
 test('graded card: compare the visible score beside a checkmark with this question’s own maximum', async t=>{
   const path='/mooc-ans/work/selectWorkQuestionYiPiYue';
@@ -1466,4 +1482,61 @@ test('reviewed choices follow content when reordered and miss on a changed distr
   await page.evaluate(()=>document.querySelector('label').lastChild.data='A. 紫色');
   await check(6,0);
   assert.equal(await page.evaluate(()=>arkRequests.length),1);
+});
+
+test('review bank: reject choice answers when options are missing but still save text answers', async t => {
+  const path = '/mooc-ans/work/selectWorkQuestionYiPiYue';
+  const { page, check } = await course(t, '<iframe src="' + path + '"></iframe>', 'mooc1.chaoxing.com', {
+    [path]: '<div class="TiMu"><div class="Zy_TItle">1 【单选题】无选项题</div><div>正确答案：B</div></div>' +
+      '<div class="TiMu"><div class="Zy_TItle">2 【判断题】正常判断</div><div>正确答案：对</div></div>'
+  });
+  await page.evaluate(() => { localStorage.dsl_autonext = '0'; });
+  await check(6, 0);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname] || '{}')), {
+    '正常判断': { type: 'text', value: '对' }
+  });
+});
+
+test('review bank: reject choice answers while custom quiz font is still pending', async t => {
+  const path = '/mooc-ans/work/selectWorkQuestionYiPiYue';
+  const { page, check } = await course(t, '<iframe src="' + path + '"></iframe>', 'mooc1.chaoxing.com', {
+    [path]: '<style>@font-face{font-family:cxsecret;src:url("/missing-font.ttf")}</style>' +
+      '<div class="TiMu"><div class="Zy_TItle">1 【单选题】加密字体题</div>' +
+      '<ul class="Zy_ulTop"><li class="font-cxsecret" style="font-family:cxsecret">A. 甲</li><li class="font-cxsecret" style="font-family:cxsecret">B. 乙</li></ul>' +
+      '<div>正确答案：B</div></div>'
+  });
+  await page.evaluate(() => { localStorage.dsl_autonext = '0'; });
+  await check(6, 0);
+  assert.equal(await page.evaluate(() => localStorage.getItem('dsl_qbank_' + location.hostname)), null);
+});
+
+test('quiz: ignore legacy position-only local bank entries instead of guessing by index', async t => {
+  const { page, check } = await course(t, aiChoice + aiSubmit, 'mooc1.chaoxing.com', {}, mockArk);
+  await enableQuiz(page, {}, false);
+  await page.evaluate(() => {
+    localStorage.setItem('dsl_qbank_' + location.hostname, JSON.stringify({
+      '天空颜色': { type: 'index', index: 1 }
+    }));
+  });
+  await check(6, 0);
+  // 本地旧位置缓存必须被忽略，不可跳过模型直接按 index 1 盲选
+  assert.equal(await page.evaluate(() => arkRequests.length), 1);
+  assert.equal(await page.locator('input[name=color]').nth(1).isChecked(), false);
+});
+
+test('review bank: allow stem image when options are plain text, reject choice image or math', async t => {
+  const path = '/mooc-ans/work/selectWorkQuestionYiPiYue';
+  const { page, check } = await course(t, '<iframe src="' + path + '"></iframe>', 'mooc1.chaoxing.com', {
+    [path]: '<div class="TiMu"><div class="Zy_TItle">1 【单选题】带图题干<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div>' +
+      '<ul class="Zy_ulTop"><li>A. 甲项</li><li>B. 乙项</li></ul><div>正确答案：B</div></div>' +
+      '<div class="TiMu"><div class="Zy_TItle">2 【单选题】选项带图</div>' +
+      '<ul class="Zy_ulTop"><li>A. <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">图一</li><li>B. 图二</li></ul><div>正确答案：A</div></div>' +
+      '<div class="TiMu"><div class="Zy_TItle">3 【单选题】选项带公式</div>' +
+      '<ul class="Zy_ulTop"><li>A. <math><mi>x</mi></math>变量</li><li>B. 常量</li></ul><div>正确答案：A</div></div>'
+  });
+  await page.evaluate(() => { localStorage.dsl_autonext = '0'; });
+  await check(6, 0);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage['dsl_qbank_' + location.hostname] || '{}')), {
+    '带图题干': { type: 'index', index: 1, choiceTexts: ['甲项', '乙项'] }
+  });
 });

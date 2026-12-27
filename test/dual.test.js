@@ -5,6 +5,58 @@ const os = require('node:os');
 const path = require('node:path');
 const { openSlot } = require('../dual');
 
+for (const slot of ['A', 'B']) test(slot + ': submission confirmation defaults off, clears callbacks and persists per slot', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'submit-confirm-'));
+  let ctx;
+  t.after(async () => { if (ctx) await ctx.close(); await fs.rm(root, {recursive:true, force:true, maxRetries:4}); });
+  async function start() {
+    ctx = await openSlot(slot, {root, headless:true});
+    await ctx.route('**/*', r => r.fulfill({contentType:'text/html; charset=utf-8', body:'<!doctype html><div class="TiMu"><div class="title">确认开关模拟题</div><label><input type="radio" name="q">甲</label><label><input type="radio" name="q">乙</label></div><button onclick="window.sent=(window.sent||0)+1">提交</button>'}));
+    const p = ctx.pages()[0] || await ctx.newPage();
+    await p.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+    await p.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
+    await p.goto('https://mooc1.chaoxing.com/course');
+    await p.locator('#dsl-helper-btn').click({force:true});
+    return p;
+  }
+  let p = await start();
+  const confirm = p.locator('#dsl-helper-submitconfirm');
+  assert.equal(await confirm.isChecked(), false);
+  await p.locator('#dsl-helper-autoanswer').check();
+  await p.locator('#dsl-helper-autosubmit').check();
+  await p.clock.runFor(12000);
+  assert.equal(await p.evaluate(() => window.sent || 0), 0, 'unknown answer still blocks submission');
+  await p.evaluate(() => {
+    window._courseHelperQuestionBank = {'确认开关模拟题':{type:'index',index:1,choiceTexts:['甲','乙']}};
+  });
+  await confirm.check();
+  await p.clock.runFor(12000);
+  assert.equal(await p.locator('#dsl-helper-approve').isVisible(), true);
+  await p.locator('#dsl-helper-autosubmit').uncheck();
+  assert.equal(await p.evaluate(() => document.querySelector('#dsl-helper-approve').onclick), null);
+  assert.equal(await p.locator('#dsl-helper-approve').isVisible(), false);
+  await p.locator('#dsl-helper-autosubmit').check();
+  await p.clock.runFor(12000);
+  assert.equal(await p.locator('#dsl-helper-approve').isVisible(), true);
+  await p.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<div id="popcontent">确认提交</div>'));
+  await confirm.uncheck();
+  assert.equal(await p.evaluate(() => document.querySelector('#dsl-helper-approve').onclick), null);
+  assert.equal(await p.locator('#dsl-helper-approve').isVisible(), false);
+  await p.clock.runFor(6000);
+  assert.equal(await p.evaluate(() => window.sent || 0), 0, 'existing platform prompt blocks submission');
+  await p.evaluate(() => document.querySelector('#popcontent').remove());
+  await p.clock.runFor(6000);
+  assert.equal(await p.evaluate(() => window.sent), 1);
+  await confirm.check();
+  await p.evaluate(slot => {
+    localStorage.setItem('dsl_submitconfirm_' + (slot === 'A' ? 'B' : 'A'), '0');
+  }, slot);
+  await ctx.close(); ctx = null;
+  p = await start();
+  assert.equal(await p.locator('#dsl-helper-submitconfirm').isChecked(), true);
+  assert.equal(await p.evaluate(slot => localStorage.getItem('dsl_submitconfirm_' + slot), slot), '1');
+});
+
 test('dual: two persistent Edge profiles isolate sessions, playback, quiz pauses and settings', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'course-helper-test-'));
   const running = new Set();
@@ -47,7 +99,7 @@ test('dual: two persistent Edge profiles isolate sessions, playback, quiz pauses
   await Promise.all([set(a,'A'),set(b,'B')]);
   await a.evaluate(()=>{
     localStorage.dsl_doubao_bank_test = 'unverified-a';
-    document.body.insertAdjacentHTML('beforeend','<div class="TiMu"><div class="title">共享测试题</div><div class="right_answer">正确答案：B</div></div>');
+    document.body.insertAdjacentHTML('beforeend','<div class="TiMu"><div class="title">共享测试题</div><label><input type="radio" name="s">A. 甲</label><label><input type="radio" name="s">B. 乙</label><div class="right_answer">正确答案：B</div></div>');
   });
   const tick=async(ms)=>Promise.all([a.clock.runFor(ms),b.clock.runFor(ms)]);
   await tick(3000);
@@ -55,12 +107,13 @@ test('dual: two persistent Edge profiles isolate sessions, playback, quiz pauses
   await a.evaluate(()=>document.querySelector('.TiMu').remove());
   await tick(3000);
   await b.waitForFunction(()=>!!localStorage['dsl_qbank_'+location.hostname]);
-  assert.deepEqual(await b.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname])),{'共享测试题':{type:'index',index:1}});
+  const expectedShared={'共享测试题':{type:'index',index:1,choiceTexts:['甲','乙']}};
+  assert.deepEqual(await b.evaluate(()=>JSON.parse(localStorage['dsl_qbank_'+location.hostname])),expectedShared);
   assert.equal(await b.evaluate(()=>localStorage.dsl_doubao_bank_test),undefined);
   await b.locator('#dsl-helper-btn').click({force:true});
   await b.getByPlaceholder('搜索共享题库').fill('共享测试');
   assert.match(await b.locator('#dsl-helper').textContent(),/共享测试题\s*B/);
-  assert.deepEqual(JSON.parse(await fs.readFile(path.join(root,'verified.json'),'utf8')),{'共享测试题':{type:'index',index:1}});
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(root,'verified.json'),'utf8')),expectedShared);
   for(const [p,id] of [[a,'A'],[b,'B']]) {
     assert.deepEqual(await p.evaluate(()=>[document.cookie,localStorage.dsl_qbank_test,plays,document.querySelector('video').playbackRate]),
       ['sample='+id,id,1,id==='A'?1.5:2]);
@@ -81,6 +134,7 @@ test('dual: two persistent Edge profiles isolate sessions, playback, quiz pauses
     document.querySelector('.TiMu').outerHTML='<div class="TiMu"><div class="title">共享测试题</div><label><input type="radio" name="r">甲</label><label><input type="radio" name="r">乙</label></div>';
   });
   await b.locator('#dsl-helper-autoanswer').check();
+  await b.locator('#dsl-helper-submitconfirm').check();
   await b.locator('#dsl-helper-autosubmit').check();
   await tick(12000);
   assert.equal(await b.locator('.TiMu input').nth(1).isChecked(),true);
@@ -139,10 +193,10 @@ test('shared bank: reload from disk, reject foreign origins and keep only answer
   assert.equal(store({...local,frame:src('https://mooc1.chaoxing.com').frame},-1),null);
   assert.equal(store(local,-1,[['__proto__',{type:'index',index:0}]]),null);
   assert.equal(store(local,-1,[['bad',{type:'multiple',indexes:[0,0]}]]),null);
-  const rows=[['题目',{type:'multiple',indexes:[0,2],unrelated:'ignored'}]];
+  const rows=[['题目',{type:'multiple',indexes:[0,2],choiceTexts:['甲','乙','丙','丁'],unrelated:'ignored'}]];
   const {revision}=store(local,-1,rows);
   assert.equal(store(local,revision,rows).bank,null);
-  assert.deepEqual(createStore(root)(local,-1).bank,{'题目':{type:'multiple',indexes:[0,2]}});
+  assert.deepEqual(createStore(root)(local,-1).bank,{'题目':{type:'multiple',indexes:[0,2],choiceTexts:['甲','乙','丙','丁']}});
 });
 
 for(const slot of ['A','B']) test(slot+': model settings stay in launcher, mock answers cached locally, submit waits',async t=>{
@@ -178,7 +232,8 @@ for(const slot of ['A','B']) test(slot+': model settings stay in launcher, mock 
     await p.keyboard.press('ArrowDown');
   }
   await p.locator('#dsl-helper-autoanswer').check();
-  await p.locator('#dsl-helper-autosubmit').check();
+  await p.locator('#dsl-helper-submitconfirm').check();
+    await p.locator('#dsl-helper-autosubmit').check();
   await p.locator('#dsl-helper-approve').waitFor({timeout:16000});
   assert.equal(await p.locator('.TiMu input').nth(1).isChecked(),true);
   assert.equal(requests,1);
@@ -193,13 +248,13 @@ test('import: preserve existing corrections and keep model answers separate on t
   const {importBank,createStore}=require('../shared-bank');
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'bank-import-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const original={type:'index',index:1};
+  const original={type:'index',index:1,choiceTexts:['甲','乙']};
   const id=JSON.stringify(['单选',false,'题目',['甲','乙']]);
   const data={test:original,__doubao_unverified__:{[id]:{
     question:'题目',source:'doubao',verified:false,options:['甲','乙'],value:'A',selected:['甲']
   }}};
   assert.deepEqual(importBank(root,data),[1,1]);
-  importBank(root,{test:{type:'index',index:0}});
+  importBank(root,{test:{type:'index',index:0,choiceTexts:['甲','乙']}});
   const store=createStore(root);
   const source=host=>{const frame={url:()=> 'https://'+host+'.chaoxing.com/course'};return {frame,page:{mainFrame:()=>frame}};};
   const initial=store(source('mooc1'),-1);
